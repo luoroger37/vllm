@@ -565,6 +565,16 @@ class OffloadingConnectorScheduler:
         self.config = SchedulerOffloadConfig.from_spec(
             spec, vllm_config, kv_cache_config
         )
+        # Offloading reports only prefix-cacheable groups as restored. A
+        # missing bounded-replay group leaves work for the same forward step.
+        self._unrestored_replay_tokens = max(
+            (
+                group.kv_cache_spec.prefix_replay_tokens
+                for group_id, group in enumerate(kv_cache_config.kv_cache_groups)
+                if group_id not in kv_cache_config.prefix_cacheable_group_ids
+            ),
+            default=0,
+        )
         self.manager: OffloadingManager = spec.get_manager()
         self._connector_stats = OffloadingConnectorStats()
         # The static config facts ride on the first stats payload of this
@@ -1286,11 +1296,15 @@ class OffloadingConnectorScheduler:
         """Reserve the step's sync-load budget for a hit, if it fits."""
         req_id = req_status.req.request_id
         self._current_batch_sync_loads.discard(req_id)
-        # Keep at least one token to compute, or the request can't be scheduled.
-        if (
-            not self.config.sync_load_budget_bytes
-            or not num_hit_tokens
-            or num_computed_tokens + num_hit_tokens >= req_status.req.num_tokens
+        if not self.config.sync_load_budget_bytes or not num_hit_tokens:
+            return False
+        hit_end = num_computed_tokens + num_hit_tokens
+        # A sync load needs a forward step. An exact hit can run one if
+        # bounded replay still has to rebuild its window; core discards hits
+        # no longer than that window.
+        if hit_end >= req_status.req.num_tokens and (
+            hit_end != req_status.req.num_tokens
+            or not 0 < self._unrestored_replay_tokens < hit_end
         ):
             return False
         # Overestimates sliding-window and recurrent groups, which load less.
