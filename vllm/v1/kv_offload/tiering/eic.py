@@ -158,6 +158,7 @@ class EicTierManager(SecondaryTierManager):
         protocol_version: str = "legacy",
         checksum_mode: str = "none",
         lookup_batch_keys: int = 1024,
+        endpoint_type: str = "fixed_list",
     ) -> None:
         super().__init__(
             offloading_spec, primary_kv_view, tier_type, backpressure_detector
@@ -268,18 +269,28 @@ class EicTierManager(SecondaryTierManager):
                 prior_end = end
             if not spans:
                 raise ValueError("EIC cache group cannot have an empty payload")
+        if endpoint_type not in ("fixed_list", "consul"):
+            raise ValueError("EIC endpoint_type must be 'fixed_list' or 'consul'")
+        self._page_tokens = config.cache.tokens_per_hash
         self._page_layout: EicPageLayout | None = None
         if self._direct_pages and (
-            active_groups != {4} or active_groups != self._canonical_groups
+            len(active_groups) != 1
+            or active_groups != self._canonical_groups
+            or not active_groups <= {4, 8}
         ):
-            raise ValueError("EIC v5 requires the certified group 4 canonical page")
+            raise ValueError("EIC v5 requires a certified canonical page group")
         if atomic_page_publish:
             if (
                 self._deduplicate
-                or config.cache.tokens_per_hash != 128
-                or any(group.tokens_per_block != 128 for group in config.groups)
+                or self._page_tokens not in (64, 128)
+                or any(
+                    group.tokens_per_block != self._page_tokens
+                    for group in config.groups
+                )
             ):
-                raise ValueError("Atomic EIC pages require full-rank 128-token groups")
+                raise ValueError(
+                    "Atomic EIC pages require full-rank 64- or 128-token groups"
+                )
             self._page_layout = EicPageLayout(self._page_ranges)
             overhead = (
                 (4 if self._crc32c else 0) if self._direct_pages else _COMMIT_BYTES
@@ -385,21 +396,32 @@ class EicTierManager(SecondaryTierManager):
         self._resources.callback(self._data.release)
         option = sdk.InitOption()
         option.transport_type = sdk.TransportType.TRANSPORT_RDMA
+        if hasattr(sdk, "EndpointType") and hasattr(option, "endpoint_type"):
+            option.endpoint_type = (
+                sdk.EndpointType.CONSUL
+                if endpoint_type == "consul"
+                else sdk.EndpointType.FIXED_LIST
+            )
         option.flag_file = flags_file
         option.log_dir = log_dir
         option.log_level = sdk.LogLevel(2)
+        # Keep InitOption alive for process lifetime (EIC stores its pointer).
+        self._init_option = option
         endpoint = endpoint.removeprefix("eic://")
 
-        def open_client() -> _EicClient:
+        def open_storage() -> Any:
             storage = sdk.Client()
             if storage.init(instance, endpoint, option) != int(sdk.StatusCode.SUCCESS):
                 storage.deinit()
                 raise RuntimeError("EIC client initialization failed")
             self._resources.callback(self._deinit, storage)
-            return _EicClient(storage)
+            return storage
 
-        def open_lane() -> _EicLane:
-            client = open_client()
+        def open_lane(shared_storage: Any) -> _EicLane:
+            # Share one thread-safe sdk.Client() per process to satisfy EIC's
+            # unique cluster_uuid registration, while keeping per-lane locks and
+            # independently registered staging buffers for concurrent I/O.
+            client = _EicClient(shared_storage)
             staging = torch.empty(
                 (batch_chunks, self._staging_stride), dtype=torch.uint8, pin_memory=True
             )
@@ -416,12 +438,13 @@ class EicTierManager(SecondaryTierManager):
             return _EicLane(client, staging, view)
 
         try:
-            self._write_lane = open_lane()
+            shared_storage = open_storage()
+            self._write_lane = open_lane(shared_storage)
             self._read_lanes: SimpleQueue[_EicLane] = SimpleQueue()
             for _ in range(read_lanes):
-                self._read_lanes.put(open_lane())
+                self._read_lanes.put(open_lane(shared_storage))
             self._lookup_client = (
-                open_client() if read_lanes else self._write_lane.client
+                _EicClient(shared_storage) if read_lanes else self._write_lane.client
             )
         except BaseException:
             try:
@@ -569,6 +592,8 @@ class EicTierManager(SecondaryTierManager):
             return []
         option = self._sdk.ExistOption()
         option.ns = self._namespace
+        if hasattr(option, "atomic_check"):
+            option.atomic_check = True
         with client.lock:
             timeout = self._remaining_ms(deadline)
             if timeout is not None:
@@ -1059,7 +1084,7 @@ class EicTierManager(SecondaryTierManager):
                     separators=(",", ":"),
                 ),
             )
-        return successful, sum(hits) * self._staging_stride
+        return successful, accepted * self._staging_stride
 
     def _copy_spans(
         self,
@@ -1123,8 +1148,8 @@ class EicTierManager(SecondaryTierManager):
         if not (self._read_borrow_executor or self._read_batch_executor):
             return None
         with self._read_admission_lock:
-            # A second admitted job takes priority even before its worker runs.
-            if self._pending_reads != 1:
+            # At full admission, let primary reads acquire the available lanes.
+            if self._pending_reads >= self._read_lane_count:
                 return None
             try:
                 return self._read_lanes.get_nowait()
@@ -1387,9 +1412,9 @@ class EicTierManager(SecondaryTierManager):
         if self._read_recompute_tokens_per_second and length is not None:
             window = req_context.get_state(_EicReadWindow)
             if window is None:
-                pages = max(0, length - 1) // 128
+                pages = max(0, length - 1) // self._page_tokens
                 budget = self._read_budget_seconds(
-                    pages, 128 * pages, pages * self._staging_stride
+                    pages, self._page_tokens * pages, pages * self._staging_stride
                 )
                 started = time.monotonic()
                 window = _EicReadWindow(started, started + budget)
@@ -1515,7 +1540,9 @@ class EicTierManager(SecondaryTierManager):
             pages = transfer_bytes // self._staging_stride
             # Native promotion supplies only the missing contiguous spans.
             # Budget their actual recomputation cost, not the whole prompt.
-            budget = self._read_budget_seconds(pages, 128 * pages, transfer_bytes)
+            budget = self._read_budget_seconds(
+                pages, self._page_tokens * pages, transfer_bytes
+            )
             deadline = min(window.deadline, window.started + budget)
             if deadline - time.monotonic() < transfer_bytes / self._observed_read_rate:
                 logger.info(
@@ -1605,7 +1632,8 @@ class EicTierManager(SecondaryTierManager):
         for job_id, (future, releasable) in list(self._retired_reads.items()):
             if future.done():
                 del self._retired_reads[job_id]
-                self._pending_reads -= 1
+                with self._read_admission_lock:
+                    self._pending_reads -= 1
                 self._release_budget(job_id)
                 releasable.set()
 
@@ -1643,7 +1671,8 @@ class EicTierManager(SecondaryTierManager):
                 self._read_progress.pop(job_id, None)
                 releasable = None
                 if future.done() or future.cancel():
-                    self._pending_reads -= 1
+                    with self._read_admission_lock:
+                        self._pending_reads -= 1
                 else:
                     releasable = threading.Event()
                     self._retired_reads[job_id] = future, releasable
@@ -1676,7 +1705,8 @@ class EicTierManager(SecondaryTierManager):
                     continue
             del self._pending[job_id]
             self._read_progress.pop(job_id, None)
-            self._pending_reads -= int(job.is_promotion)
+            with self._read_admission_lock:
+                self._pending_reads -= int(job.is_promotion)
             if future.cancelled():
                 result = JobResult(job_id=job_id, success=False)
                 if not job.is_promotion and self._write_receipts:

@@ -52,6 +52,21 @@ _DSV41_PCP_PAYLOAD_RANGES = (
     (138240, 212992),
     (213120, 230016),
 )
+# Verified on 8xH20 (SM90) with 64-token BLHNC FlashMLA sparse layout.
+_DSV41_SM90_64_PAYLOAD_RANGES = (
+    (0, 18688),
+    (19008, 37696),
+    (38016, 56704),
+    (57024, 61248),
+    (61632, 65856),
+    (66240, 70464),
+    (70848, 108224),
+    (108288, 116736),
+)
+_DSV41_CERTIFIED_PROFILES = {
+    (128, 230400): _DSV41_PCP_PAYLOAD_RANGES,
+    (64, 116928): _DSV41_SM90_64_PAYLOAD_RANGES,
+}
 
 
 def get_offloading_group_ids(kv_cache_config: "KVCacheConfig") -> tuple[int, ...]:
@@ -352,6 +367,9 @@ def build_offloading_config(
             )
         except KeyError as error:
             raise ValueError("Missing effective packed KV range for EIC") from error
+        certified_spans = _DSV41_CERTIFIED_PROFILES.get(
+            (tokens_per_hash, worker_kv_bytes_per_block)
+        )
         if (
             (
                 dsv41_full_prefill_pcp
@@ -360,17 +378,16 @@ def build_offloading_config(
                     and any(tier.get("protocol_version") == "v5" for tier in eic_tiers)
                 )
             )
-            and worker_kv_bytes_per_block == 230400
+            and certified_spans is not None
             and blocks_per_chunk == 1
-            and tokens_per_hash == 128
         ):
             packed_pcp_replicated_groups = tuple(
                 group.group_id
                 for group, (group_idx, spans) in zip(groups, packed_ranges, strict=True)
                 if group.group_id == group_idx
-                and group.tokens_per_block == 128
+                and group.tokens_per_block == tokens_per_hash
                 and set(group.layer_names) == _DSV41_PCP_SOURCE_LAYERS
-                and spans == _DSV41_PCP_PAYLOAD_RANGES
+                and spans == certified_spans
             )
     if packed_pcp_single_copy_host and (
         not packed_pcp_replicated_groups
