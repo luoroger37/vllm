@@ -113,6 +113,73 @@ class _EicLookup(AsyncLookupManager):
         return self._tier.exists(keys, window.deadline if window is not None else None)
 
 
+class EicAdminOperations:
+    """Call SDK administration methods on a caller-owned, initialized client.
+
+    The caller controls the SDK options, namespace, and client lifetime.
+    SDK return codes and outcomes are passed through, including partial failures.
+    """
+
+    def __init__(self, client: Any, sdk: Any):
+        self._client = client
+        self._sdk = sdk
+
+    def _call(self, name: str, *args: Any) -> Any:
+        method = getattr(self._client, name, None)
+        if method is None:
+            raise NotImplementedError(f"EIC SDK does not export {name}")
+        return method(*args)
+
+    def mdel(self, keys: Any, option: Any = None) -> Any:
+        return self._call("mdel", keys, option)
+
+    def mexpire(self, keys: Any, ttl_seconds: int, option: Any = None) -> Any:
+        method = getattr(self._client, "mexpire", None)
+        if method is not None:
+            return method(keys, ttl_seconds, option)
+
+        # SDK 1.7.3 exposes mexpire on the native adapter without a
+        # corresponding Python Client method.
+        native = getattr(self._client, "obj", None)
+        method = getattr(native, "mexpire", None)
+        if method is None or not hasattr(self._sdk, "ExpireOutcome"):
+            raise NotImplementedError("EIC SDK does not export mexpire")
+        if option is None:
+            if not hasattr(self._sdk, "ExpireOption"):
+                raise NotImplementedError("EIC SDK does not export ExpireOption")
+            option = self._sdk.ExpireOption()
+        outcome = self._sdk.ExpireOutcome()
+        status = method(keys, ttl_seconds, option, outcome)
+        return status, outcome
+
+    def mttl(self, keys: Any, option: Any = None) -> Any:
+        return self._call("mttl", keys, option)
+
+    def stat_cluster(self, option: Any = None) -> Any:
+        return self._call("stat_cluster", option)
+
+    def create_keyset(self, name: str, option: Any = None) -> Any:
+        return self._call("create_keyset", name, option)
+
+    def get_keyset(self, name: str, option: Any = None) -> Any:
+        return self._call("get_keyset", name, option)
+
+    def exist_keyset(self, name: str, option: Any = None) -> Any:
+        return self._call("exist_keyset", name, option)
+
+    def delete_keyset(self, name: str, option: Any = None) -> Any:
+        return self._call("delete_keyset", name, option)
+
+    def modify_keyset(self, name: str, option: Any = None) -> Any:
+        return self._call("modify_keyset", name, option)
+
+    def list_keysets(self, option: Any = None) -> Any:
+        return self._call("list_keysets", option)
+
+    def list_keys_in_keyset(self, option: Any = None) -> Any:
+        return self._call("list_keys_in_keyset", option)
+
+
 class EicTierManager(SecondaryTierManager):
     """Store complete host chunks under an engine-independent content key.
 
