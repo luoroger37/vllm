@@ -10,13 +10,16 @@ import json
 import math
 import os
 import re
+import struct
 import threading
 import time
 from _thread import LockType
-from collections.abc import Callable, Collection, Iterable
+from collections.abc import Callable, Collection, Iterable, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import ExitStack
+from ctypes import PyDLL, addressof, c_size_t, c_ubyte, c_uint32, c_void_p
 from dataclasses import dataclass, field
+from importlib.util import find_spec
 from itertools import batched
 from queue import Empty, SimpleQueue
 from typing import Any, ClassVar
@@ -50,6 +53,7 @@ from vllm.v1.kv_offload.tiering.host_budget import HostByteBudget, HostByteLease
 logger = init_logger(__name__)
 
 _CHECKSUM_BYTES = hashlib.sha256().digest_size
+_CRC32C = struct.Struct(">I")
 _EMPTY_CHECKSUM = bytes(_CHECKSUM_BYTES)
 _COMMIT_BYTES = 2 * _CHECKSUM_BYTES
 _READ_BYTES_PER_SECOND = 900_000_000
@@ -63,6 +67,24 @@ def _payload_checksum(key: str, payload: memoryview) -> bytes:
     digest = hashlib.sha256(key.encode())
     digest.update(payload)
     return digest.digest()
+
+
+def _load_native_crc32c() -> Callable[[int, int, int], int] | None:
+    # The pinned C wheel rejects memoryview at its Python boundary. Its public
+    # crc32c_extend C entry point accepts a pointer into our registered buffer.
+    # Keep the GIL across each short span call. Releasing it per span makes
+    # the four RDMA lanes contend on reacquisition throughout a page batch.
+    extension = find_spec("google_crc32c._crc32c")
+    if extension is not None and extension.origin is not None:
+        try:
+            extend = PyDLL(extension.origin).crc32c_extend
+        except (OSError, AttributeError) as exc:
+            logger.warning("EIC direct CRC32C unavailable: %s", exc)
+        else:
+            extend.argtypes = (c_uint32, c_void_p, c_size_t)
+            extend.restype = c_uint32
+            return extend
+    return None
 
 
 @dataclass
@@ -226,6 +248,7 @@ class EicTierManager(SecondaryTierManager):
         checksum_mode: str = "none",
         lookup_batch_keys: int = 1024,
         endpoint_type: str = "fixed_list",
+        zero_copy_pages: bool = False,
     ) -> None:
         super().__init__(
             offloading_spec, primary_kv_view, tier_type, backpressure_detector
@@ -275,12 +298,17 @@ class EicTierManager(SecondaryTierManager):
         ):
             raise ValueError("EIC CRC32C diagnostics require v5 pages")
         self._crc32c = None
+        self._crc32c_extend = None
+        if type(zero_copy_pages) is not bool:
+            raise ValueError("zero_copy_pages must be a boolean")
         if checksum_mode == "crc32c":
             import google_crc32c
 
             if google_crc32c.implementation != "c":
                 raise ValueError("EIC CRC32C diagnostics require the C implementation")
             self._crc32c = google_crc32c.value
+            if zero_copy_pages:
+                self._crc32c_extend = _load_native_crc32c()
         if primary_kv_view.nbytes % self.block_size_bytes:
             raise ValueError("EIC primary region is not aligned to a whole chunk")
 
@@ -439,6 +467,8 @@ class EicTierManager(SecondaryTierManager):
             else None
         )
         self._data = primary_kv_view.cast("B")
+        self._primary_address: int | None = None
+        self._primary_span_buffers: tuple[Any, ...] = ()
         self._batch_chunks = batch_chunks
         self._lookup_batch_keys = lookup_batch_keys if direct_pages else batch_chunks
         self._max_queued_jobs = max_queued_jobs
@@ -477,6 +507,57 @@ class EicTierManager(SecondaryTierManager):
         endpoint = endpoint.removeprefix("eic://")
 
         def open_storage() -> Any:
+            if self._direct_pages and zero_copy_pages and self._host_rank_count == 1:
+                (spans,) = self._page_ranges.values()
+                crc_fits = (
+                    self._crc32c_extend is not None
+                    and spans[-1][1] <= self.block_size_bytes - _CRC32C.size
+                )
+                if self._crc32c is None or crc_fits:
+                    storage = sdk.InnerClient()
+                    advanced = sdk.InitAdvancedOption()
+                    advanced.local_affinity = False
+                    if storage.init(instance, endpoint, option, advanced) == int(
+                        sdk.StatusCode.SUCCESS
+                    ):
+                        address = addressof(c_ubyte.from_buffer(self._data))
+                        registered = sdk.IOBuffers()
+                        registered.append(address, self._data.nbytes, True)
+                        memory_info = sdk.MemoryInfo()
+                        memory_info.type = sdk.MemoryType.MEMORY_DEFAULT
+                        if storage.register_memory(registered, memory_info) is True:
+                            self._resources.callback(self._deinit, storage)
+                            self._resources.callback(
+                                storage.unregister_memory, registered
+                            )
+                            self._primary_address = address
+                            # Construct immutable SDK descriptors before any
+                            # read lane starts. Per-page pybind calls in the
+                            # native read loop serialize concurrent lanes.
+                            ranges = spans
+                            if self._crc32c_extend is not None:
+                                end = self.block_size_bytes
+                                ranges = (*spans, (end - _CRC32C.size, end))
+                            descriptors = []
+                            for base in range(
+                                address,
+                                address + self._data.nbytes,
+                                self.block_size_bytes,
+                            ):
+                                buffers = sdk.IOBuffers()
+                                for begin, end in ranges:
+                                    buffers.append(base + begin, end - begin, True)
+                                descriptors.append(buffers)
+                            self._primary_span_buffers = tuple(descriptors)
+                            logger.info(
+                                "EIC zero-copy read enabled for %d Primary Host bytes",
+                                self._data.nbytes,
+                            )
+                            return storage
+                    storage.deinit()
+                    logger.warning(
+                        "EIC Primary Host registration unavailable; using staging"
+                    )
             storage = sdk.Client()
             if storage.init(instance, endpoint, option) != int(sdk.StatusCode.SUCCESS):
                 storage.deinit()
@@ -555,6 +636,7 @@ class EicTierManager(SecondaryTierManager):
         self._budget_leases: dict[int, HostByteLease] = {}
         self._rejected: list[tuple[TransferJob, JobResult]] = []
         self._pending_reads = 0
+        self._read_progress_event: threading.Event | None = None
         self._read_deadlines: dict[str, float] = {}
         self._lookup = _EicLookup(self, max_lookup_keys)
         group_layout = tuple(
@@ -665,7 +747,7 @@ class EicTierManager(SecondaryTierManager):
             timeout = self._remaining_ms(deadline)
             if timeout is not None:
                 option.timeout_ms = timeout
-            status, result = client.storage.mexist(self._key_vector(names), option)
+            status, result, *_ = client.storage.mexist(self._key_vector(names), option)
         return self._outcomes(status, result, len(names), missing_ok=True)
 
     def _read_modes(
@@ -849,7 +931,9 @@ class EicTierManager(SecondaryTierManager):
                 options.atomic_read = True
                 if timeout is not None:
                     options.timeout_ms = timeout
-                status, _, outcome = lane.client.storage.mget(vector, options, buffers)
+                status, _, outcome, *_ = lane.client.storage.mget(
+                    vector, options, buffers
+                )
             else:
                 options = self._sdk.SetOption()
                 options.ns = self._namespace
@@ -857,7 +941,8 @@ class EicTierManager(SecondaryTierManager):
                 options.ttl_second = self._ttl_seconds
                 if timeout is not None:
                     options.timeout_ms = timeout
-                status, outcome = lane.client.storage.mset(vector, buffers, options)
+                # ISetOption in SDK 1.7.3 cannot carry a per-page TTL.
+                status, outcome, *_ = lane.client.storage.mset(vector, buffers, options)
         if not self._direct_pages:
             self._remaining_ms(deadline)
         return self._outcomes(status, outcome, len(rows), missing_ok=load)
@@ -1070,6 +1155,8 @@ class EicTierManager(SecondaryTierManager):
         load: bool,
         observed_job: TransferJob | None = None,
     ) -> tuple[list[OffloadKey], int]:
+        if load and self._primary_address is not None:
+            return self._load_pages_into_primary(lane, pages, deadline, observed_job)
         layout = self._page_layout
         assert layout is not None
         view = lane.view
@@ -1093,7 +1180,7 @@ class EicTierManager(SecondaryTierManager):
                 )
             if self._crc32c is not None:
                 end = start + layout.payload_bytes
-                view[end : end + 4] = self._crc32c(bytes(view[start:end])).to_bytes(4)
+                _CRC32C.pack_into(view, end, self._staging_crc32c(lane, start, end))
 
         started = time.monotonic_ns() if observed_job is not None else 0
         hits = self._transfer_objects(lane, rows, deadline, load=load)
@@ -1106,8 +1193,9 @@ class EicTierManager(SecondaryTierManager):
             if load:
                 if self._crc32c is not None:
                     end = start + layout.payload_bytes
-                    if self._crc32c(bytes(view[start:end])) != int.from_bytes(
-                        view[end : end + 4]
+                    if (
+                        self._staging_crc32c(lane, start, end)
+                        != _CRC32C.unpack_from(view, end)[0]
                     ):
                         logger.warning("EIC v5 page failed CRC32C verification")
                         continue
@@ -1124,34 +1212,128 @@ class EicTierManager(SecondaryTierManager):
             accepted += 1
 
         if observed_job is not None:
-            done = time.monotonic_ns()
-            context = observed_job.req_context
-            logger.info(
-                "EIC read timing %s",
-                json.dumps(
-                    {
-                        "protocol_version": "v5",
-                        "engine_id": self._engine_id,
-                        "job_id": observed_job.job_id,
-                        "request_id": context.req_id,
-                        "transfer_id": (context.kv_transfer_params or {}).get(
-                            "transfer_id"
-                        ),
-                        "marker_start_ns": started,
-                        "marker_done_ns": started,
-                        "data_start_ns": started,
-                        "data_done_ns": fetched,
-                        "copy_start_ns": fetched,
-                        "copy_done_ns": done,
-                        "data_objects": len(rows),
-                        "valid_objects": accepted,
-                        "same_slot_pages": accepted,
-                        "payload_bytes": layout.payload_bytes,
-                    },
-                    separators=(",", ":"),
-                ),
+            self._log_v5_read(
+                observed_job,
+                started,
+                fetched,
+                [name for name, _, _ in rows],
+                accepted,
+                primary_direct=False,
             )
         return successful, accepted * self._staging_stride
+
+    def _staging_crc32c(self, lane: _EicLane, start: int, end: int) -> int:
+        extend = self._crc32c_extend
+        if extend is not None:
+            return extend(0, lane.staging.data_ptr() + start, end - start)
+        assert self._crc32c is not None
+        return self._crc32c(bytes(lane.view[start:end]))
+
+    def _load_pages_into_primary(
+        self,
+        lane: _EicLane,
+        pages: list[tuple[bytes, EicPageChunks]],
+        deadline: float | None,
+        observed_job: TransferJob | None,
+    ) -> tuple[list[OffloadKey], int]:
+        primary = self._primary_address
+        assert primary is not None
+        (spans,) = self._page_ranges.values()
+        crc_offset = self.block_size_bytes - _CRC32C.size
+        extend = self._crc32c_extend
+        vector = self._sdk.IOBufferVector()
+        keys = self._sdk.StringVector()
+        destinations = []
+        for token_hash, chunks in pages:
+            ((key, slot),) = chunks.values()
+            base = slot * self.block_size_bytes
+            vector.append(self._primary_span_buffers[slot])
+            keys.append(self._page_key(token_hash))
+            destinations.append((key, base))
+        if not destinations:
+            return [], 0
+
+        option = self._sdk.IGetOption()
+        option.ns = self._namespace
+        option.enable_zcopy = True
+        option.atomic_read = True
+        option.version_keys = self._sdk.StringVector([""] * len(destinations))
+        value_range = self._sdk.ValueRange()
+        value_range.offset = 0
+        value_range.length = self._staging_stride
+        for _ in destinations:
+            option.ranges.append(value_range)
+        with lane.client.lock:
+            timeout = self._remaining_ms(deadline)
+            if timeout is not None:
+                option.timeout_ms = timeout
+            started = time.monotonic_ns() if observed_job is not None else 0
+            status, _, outcome, _ = lane.client.storage.mget(keys, option, vector)
+            fetched = time.monotonic_ns() if observed_job is not None else 0
+        hits = self._outcomes(status, outcome, len(destinations), missing_ok=True)
+        successful = []
+        for (key, base), hit in zip(destinations, hits, strict=True):
+            if not hit:
+                continue
+            if extend is not None:
+                crc = 0
+                for begin, end in spans:
+                    crc = extend(crc, primary + base + begin, end - begin)
+                if crc != _CRC32C.unpack_from(self._data, base + crc_offset)[0]:
+                    logger.warning("EIC v5 page failed CRC32C verification")
+                    continue
+            successful.append(key)
+        if observed_job is not None:
+            self._log_v5_read(
+                observed_job,
+                started,
+                fetched,
+                keys,
+                len(successful),
+                primary_direct=True,
+            )
+        return successful, len(successful) * self._staging_stride
+
+    def _log_v5_read(
+        self,
+        job: TransferJob,
+        started: int,
+        fetched: int,
+        keys: Sequence[str],
+        accepted: int,
+        *,
+        primary_direct: bool,
+    ) -> None:
+        done = time.monotonic_ns()
+        context = job.req_context
+        layout = self._page_layout
+        assert layout is not None
+        logger.info(
+            "EIC read timing %s",
+            json.dumps(
+                {
+                    "protocol_version": "v5",
+                    "engine_id": self._engine_id,
+                    "job_id": job.job_id,
+                    "request_id": context.req_id,
+                    "transfer_id": (context.kv_transfer_params or {}).get(
+                        "transfer_id"
+                    ),
+                    "marker_start_ns": started,
+                    "marker_done_ns": started,
+                    "data_start_ns": started,
+                    "data_done_ns": fetched,
+                    "copy_start_ns": fetched,
+                    "copy_done_ns": done,
+                    "data_objects": len(keys),
+                    "valid_objects": accepted,
+                    "same_slot_pages": accepted,
+                    "payload_bytes": layout.payload_bytes,
+                    "primary_direct": primary_direct,
+                },
+                separators=(",", ":"),
+            ),
+        )
 
     def _copy_spans(
         self,
@@ -1496,7 +1678,9 @@ class EicTierManager(SecondaryTierManager):
             self._read_deadlines[req_id] = deadline
         return deadline
 
-    def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:
+    def lookup(
+        self, key: OffloadKey, req_context: ReqContext, *, cached_only: bool = False
+    ) -> LookupResult:
         if req_context.request_finished:
             return LookupResult.MISS
         state = req_context.get_state(_EicReadState)
@@ -1516,7 +1700,11 @@ class EicTierManager(SecondaryTierManager):
         deadline = self._request_read_deadline(req_context)
         if deadline is not None and time.monotonic() >= deadline:
             return LookupResult.MISS
-        found = self._lookup.lookup(key, req_context)
+        found = (
+            self._lookup.cached_result(key)
+            if cached_only
+            else self._lookup.lookup(key, req_context)
+        )
         if found is None:
             return LookupResult.RETRY
         return LookupResult.HIT if found else LookupResult.MISS
@@ -1560,6 +1748,18 @@ class EicTierManager(SecondaryTierManager):
 
     def submit_load(self, job_metadata: TransferJob) -> None:
         self._submit(job_metadata, load=True)
+
+    def notify_read_progress(self, event: threading.Event) -> None:
+        self._read_progress_event = event
+        self._lookup.notify_on_completion(event)
+
+    def drain_lookup_results(self) -> None:
+        self._lookup.drain_results()
+
+    def has_read_capacity(self) -> bool:
+        if self._read_lane_count:
+            return self._pending_reads < self._read_lane_count
+        return len(self._pending) + len(self._retired_reads) < self._max_queued_jobs
 
     def _submit(self, job: TransferJob, *, load: bool) -> None:
         state = None
@@ -1651,6 +1851,8 @@ class EicTierManager(SecondaryTierManager):
             self._write_probe = job.job_id
         if state is not None:
             state.active_job = job.job_id
+        if load and (event := self._read_progress_event) is not None:
+            future.add_done_callback(lambda _: event.set())
         if not load and self._write_receipts:
             logger.info(
                 "EIC write epoch=%s job=%d stage=enqueued chunks=%d bytes=%d "
@@ -1666,6 +1868,8 @@ class EicTierManager(SecondaryTierManager):
 
     def _reject_job(self, job: TransferJob, reason: str) -> None:
         self._rejected.append((job, JobResult(job_id=job.job_id, success=False)))
+        if job.is_promotion and self._read_progress_event is not None:
+            self._read_progress_event.set()
         if not job.is_promotion and self._write_receipts:
             logger.info(
                 "EIC write epoch=%s job=%d stage=rejected reason=%s at=%.6f",

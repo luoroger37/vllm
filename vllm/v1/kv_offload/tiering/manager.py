@@ -56,6 +56,7 @@ from vllm.v1.kv_offload.tiering.base import (
     SecondaryTierManager,
     TransferJob,
 )
+from vllm.v1.kv_offload.tiering.eic import EicTierManager
 from vllm.v1.kv_offload.tiering.metrics import TieringMetricsTracker
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
@@ -282,6 +283,7 @@ class TieringOffloadingManager(OffloadingManager):
         primary_tier: CPUPrimaryTierOffloadingManager,
         secondary_tiers: list[SecondaryTierManager] | None = None,
         tier_poll_interval_s: float = DEFAULT_TIER_POLL_INTERVAL_S,
+        event_driven_eic_loads: bool = False,
     ):
         """Initialize the TieringOffloadingManager.
 
@@ -293,6 +295,8 @@ class TieringOffloadingManager(OffloadingManager):
                 tiers that set tolerates_off_thread_polling. Zero or negative
                 disables the thread, leaving those tiers serviced once per
                 engine step as before.
+            event_driven_eic_loads: Advance already-requested EIC prefixes
+                between steps for a single EIC secondary tier.
 
         """
         # Guards this manager and every tier it composes, the primary tier
@@ -301,6 +305,19 @@ class TieringOffloadingManager(OffloadingManager):
         self._lock = threading.Lock()
         self.primary_tier: CPUPrimaryTierOffloadingManager = primary_tier
         self.secondary_tiers = secondary_tiers or []
+        self._tier_poll_wakeup = threading.Event()
+        self._demand_prefixes: dict[str, tuple[ReqContext, Sequence[OffloadKey]]] = {}
+        self._event_eic_tier: EicTierManager | None = None
+        if type(event_driven_eic_loads) is not bool:
+            raise ValueError("event_driven_eic_loads must be a boolean")
+        if (
+            event_driven_eic_loads
+            and tier_poll_interval_s > 0
+            and len(self.secondary_tiers) == 1
+            and isinstance(self.secondary_tiers[0], EicTierManager)
+        ):
+            self._event_eic_tier = self.secondary_tiers[0]
+            self._event_eic_tier.notify_read_progress(self._tier_poll_wakeup)
 
         self._job_id_counter: int = 0
         # Job tracking: maps job_id to metadata for all in-flight transfers.
@@ -366,13 +383,19 @@ class TieringOffloadingManager(OffloadingManager):
     def lock(self) -> threading.Lock:
         return self._lock
 
+    @property
+    def event_driven_eic_loads(self) -> bool:
+        return self._event_eic_tier is not None
+
     # ------------------------------------------------------------------
     # Tier polling
     # ------------------------------------------------------------------
 
     def _start_tier_poll_thread(self) -> None:
         """Start the tier-poll thread, if any tier asked for one."""
-        if not self._polled_tiers or self._tier_poll_interval_s <= 0:
+        if self._tier_poll_interval_s <= 0 or (
+            not self._polled_tiers and not self.event_driven_eic_loads
+        ):
             return
         self._tier_poll_thread = threading.Thread(
             target=self._tier_poll_loop,
@@ -393,6 +416,7 @@ class TieringOffloadingManager(OffloadingManager):
         and closing one underneath it can crash the process rather than raise.
         """
         self._tier_poll_stop.set()
+        self._tier_poll_wakeup.set()
         thread = self._tier_poll_thread
         if thread is None:
             return
@@ -410,8 +434,16 @@ class TieringOffloadingManager(OffloadingManager):
         # Start of the current run of failed rounds, and when one last logged.
         failing_since: float | None = None
         last_error_log = 0.0
+        timeout = 0.0 if self._polled_tiers else None
         while not self._tier_poll_stop.is_set():
+            self._tier_poll_wakeup.wait(timeout)
+            # Clear before draining. A completion after this point keeps its
+            # wakeup even when the same poll also consumes its result.
+            self._tier_poll_wakeup.clear()
+            if self._tier_poll_stop.is_set():
+                return
             if not self._lock.acquire(timeout=_TIER_POLL_LOCK_TIMEOUT_S):
+                self._tier_poll_wakeup.set()
                 now = time.monotonic()
                 if stalled_since is None:
                     stalled_since = now
@@ -450,10 +482,11 @@ class TieringOffloadingManager(OffloadingManager):
                     _TIER_POLL_GIVE_UP_AFTER_S,
                 )
                 return
-            # Yield unconditionally, and only after release(). Python locks are
-            # not fair, so a release-then-reacquire loop could starve the
-            # scheduler thread; this pause is what bounds its wait to one round.
-            self._tier_poll_stop.wait(self._tier_poll_interval_s)
+            timeout = (
+                self._tier_poll_interval_s
+                if self._polled_tiers or failing_since is not None
+                else None
+            )
 
     def poll_tiers(self) -> None:
         """Advance the control plane of tiers that cannot wait for a step.
@@ -466,7 +499,8 @@ class TieringOffloadingManager(OffloadingManager):
         design: both are per-step batching points, and running them here would
         fragment batches the scheduler thread accumulated during schedule(). A
         promotion that a lookup() from this path initiates therefore waits for
-        the next on_schedule_end() to be submitted.
+        the next on_schedule_end() to be submitted. Registered EIC demand
+        prefixes are advanced here as separate whole jobs.
 
         The caller must hold self.lock for the whole call. serve_external_requests()
         relies on that: it establishes lookup() HITs and then pins them, and the
@@ -485,6 +519,11 @@ class TieringOffloadingManager(OffloadingManager):
             self._process_finished_jobs(self._polled_tiers)
             for tier in self._polled_tiers:
                 tier.serve_external_requests(self._tier_parents[tier])
+            event_tier = self._event_eic_tier
+            if event_tier is not None:
+                self._process_finished_jobs((event_tier,))
+                event_tier.drain_lookup_results()
+                self._advance_demand_loads(event_tier)
         finally:
             self._processed_jobs_this_step = gate
 
@@ -787,6 +826,70 @@ class TieringOffloadingManager(OffloadingManager):
             return load_sources[key]
         return self.primary_tier.get_load_source(key, req_context)
 
+    def track_demand_prefix(
+        self, context: ReqContext, keys: Sequence[OffloadKey]
+    ) -> None:
+        # The scheduler already bounded the prefix by its GPU hits, load
+        # budget and first known miss.
+        self._demand_prefixes[context.req_id] = context, keys
+
+    def clear_demand_prefix(self, req_id: str) -> None:
+        self._demand_prefixes.pop(req_id, None)
+
+    def _advance_demand_loads(self, tier: EicTierManager) -> None:
+        tier_idx = self._tier_index[tier]
+        tier_label = self._metrics.tier_label(tier_idx)
+        for req_id, (context, keys) in tuple(self._demand_prefixes.items()):
+            if not tier.has_read_capacity():
+                break
+            needs_promotion = False
+            for index, key in enumerate(keys):
+                if self.primary_tier.lookup(key, context) is not LookupResult.MISS:
+                    continue
+                started = time.monotonic()
+                verdict = tier.lookup(key, context, cached_only=True)
+                if verdict is LookupResult.RETRY:
+                    # Submit one batch once the contiguous prefix is known.
+                    break
+                self._metrics.on_lookup(
+                    context, key, tier_label, verdict, time.monotonic() - started
+                )
+                if verdict is LookupResult.MISS:
+                    keys = keys[:index]
+                    break
+                needs_promotion = True
+            else:
+                verdict = LookupResult.HIT
+            if verdict is LookupResult.RETRY:
+                continue
+
+            self.clear_demand_prefix(req_id)
+            if not needs_promotion:
+                continue
+            # Passing resident keys protects the prefix from its own allocation.
+            output = self.primary_tier.prepare_write(keys, context)
+            if output is None:
+                self._metrics.on_promotion_allocation_failure()
+                continue
+            if not output.keys_to_store:
+                continue
+            assert isinstance(output.store_spec, CPULoadStoreSpec)
+            job = self._make_promotion_job(
+                PendingPromotion(
+                    context, output.keys_to_store, output.store_spec.chunk_ids.tolist()
+                )
+            )
+            self._register_job(job, tier_idx)
+            self._record_promotion_sources(tier_idx, context, job.keys)
+            tier.submit_load(job)
+
+    def _record_promotion_sources(
+        self, tier_idx: int, context: ReqContext, keys: Collection[OffloadKey]
+    ) -> None:
+        sources = self._request_load_sources.setdefault(context.req_id, {})
+        source = self.secondary_tiers[tier_idx].cache_hit_source
+        sources.update((key, source) for key in keys)
+
     def _initiate_promotion(
         self,
         tier_idx: int,
@@ -816,18 +919,15 @@ class TieringOffloadingManager(OffloadingManager):
         # preventing duplicate promotion attempts.
         primary_write_result = self.primary_tier.prepare_write([key], req_context)
 
-        if primary_write_result is None:
-            # Primary tier is full; caller should treat the chunk as unavailable
-            # rather than retrying indefinitely.
+        if primary_write_result is None or not primary_write_result.keys_to_store:
             self._metrics.on_promotion_allocation_failure()
             return False
 
         store_spec = primary_write_result.store_spec
         assert isinstance(store_spec, CPULoadStoreSpec)
-        load_sources = self._request_load_sources.setdefault(req_context.req_id, {})
-        source = self.secondary_tiers[tier_idx].cache_hit_source
-        for promoted_key in primary_write_result.keys_to_store:
-            load_sources[promoted_key] = source
+        self._record_promotion_sources(
+            tier_idx, req_context, primary_write_result.keys_to_store
+        )
         # Defer submit_load to on_schedule_end(). Group by (tier, request) so
         # each request's chunks are submitted as one batched job per tier.
         tier_pending = self._pending_load_submissions.setdefault(tier_idx, {})
@@ -853,18 +953,20 @@ class TieringOffloadingManager(OffloadingManager):
         for tier_idx, pending_by_ctx in self._pending_load_submissions.items():
             tier = self.secondary_tiers[tier_idx]
             for entry in pending_by_ctx.values():
-                job_id = self._next_job_id()
-                job_metadata = TransferJob(
-                    job_id=job_id,
-                    keys=entry.keys,
-                    chunk_ids=np.array(entry.chunk_ids, dtype=np.int32),
-                    is_promotion=True,
-                    req_context=entry.req_context,
-                )
+                job_metadata = self._make_promotion_job(entry)
                 self._register_job(job_metadata, tier_idx)
                 tier.submit_load(job_metadata)
 
         self._pending_load_submissions.clear()
+
+    def _make_promotion_job(self, entry: PendingPromotion) -> TransferJob:
+        return TransferJob(
+            job_id=self._next_job_id(),
+            keys=entry.keys,
+            chunk_ids=np.array(entry.chunk_ids, dtype=np.int32),
+            is_promotion=True,
+            req_context=entry.req_context,
+        )
 
     @override
     def prepare_load(
@@ -1155,6 +1257,7 @@ class TieringOffloadingManager(OffloadingManager):
         *,
         exclude_tier_idx: int | None = None,
     ) -> None:
+        self.clear_demand_prefix(req_context.req_id)
         self.primary_tier.on_request_finished(req_context)
         state = self._req_state[req_context.req_id]
         req_context.request_finished = True
@@ -1217,6 +1320,7 @@ class TieringOffloadingManager(OffloadingManager):
             tier.on_schedule_end(context)
 
         for req_id in context.new_req_ids:
+            self.clear_demand_prefix(req_id)
             state = self._req_state.get(req_id)
             if state is None:
                 continue
@@ -1285,6 +1389,8 @@ class TieringOffloadingManager(OffloadingManager):
         # reset below invalidates; their submit_load() has not yet been
         # called so no tier I/O is touching that memory.
         self._pending_load_submissions.clear()
+        self._demand_prefixes.clear()
+        self._tier_poll_wakeup.clear()
         self._request_load_sources.clear()
         self._metrics.assert_idle()
 

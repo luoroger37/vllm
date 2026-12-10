@@ -2768,6 +2768,7 @@ def _make_scheduler_with_lookup(
 
     scheduler = object.__new__(OffloadingConnectorScheduler)
     scheduler.manager = manager
+    scheduler._event_driven_manager = None
     scheduler._events_tracker = MagicMock()
     return scheduler
 
@@ -2836,6 +2837,18 @@ def test_sliding_window_unaligned_initial_run(middle, expected):
 
 
 class TestMaximalPrefixLookup:
+    def test_demand_event_only_receives_keys_before_the_first_miss(self):
+        keys = to_keys([1, 2, 3, 4])
+        sched = _make_scheduler_with_lookup(
+            {1: LookupResult.HIT, 2: LookupResult.RETRY, 4: LookupResult.HIT}
+        )
+        event_manager = MagicMock()
+        sched._event_driven_manager = event_manager
+        assert _maximal_lookup(sched, keys) is None
+        event_manager.track_demand_prefix.assert_called_once_with(
+            _EMPTY_REQ_CTX, keys[:2]
+        )
+
     def test_all_hit(self):
         sched = _make_scheduler_with_lookup({1: LookupResult.HIT, 2: LookupResult.HIT})
         assert _maximal_lookup(sched, to_keys([1, 2])) == 2
@@ -3751,6 +3764,7 @@ def test_pending_transfer_defers_prefix_lookup():
     """
     scheduler = object.__new__(OffloadingConnectorScheduler)
     scheduler.manager = MagicMock(spec=OffloadingManager)
+    scheduler._event_driven_manager = None
 
     request = SimpleNamespace(request_id="req-0")
     group_state = SimpleNamespace(block_ids=[1, 2, 3])

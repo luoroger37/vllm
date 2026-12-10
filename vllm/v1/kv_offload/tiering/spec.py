@@ -25,6 +25,8 @@ Configuration via kv_connector_extra_config:
         via SecondaryTierFactory.register_tier()
       - Additional tier-specific parameters are passed directly to the tier
         constructor. See each tier's documentation for supported parameters.
+  - event_driven_eic_loads: (optional) Advance already-requested EIC loads
+    from lookup completion between scheduler steps. Default: false.
 
 Example configuration:
 {
@@ -447,6 +449,9 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                     primary_tier=primary_tier,
                     secondary_tiers=secondary_tiers,
                     tier_poll_interval_s=self.tier_poll_interval_s,
+                    event_driven_eic_loads=self.extra_config.get(
+                        "event_driven_eic_loads", False
+                    ),
                 )
                 self._manager = tiering_manager
             except Exception:

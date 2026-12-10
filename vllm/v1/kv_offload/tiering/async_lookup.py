@@ -99,7 +99,7 @@ class AsyncLookupManager(ABC):
         self._outstanding_keys = 0
         self._context_independent = context_independent
 
-        # key → LookupState; scheduler-owned, no lock needed.
+        # key → LookupState; owned by the tier's serialized control plane.
         self._lookup_state: dict[OffloadKey, LookupState] = {}
         # req_id → keys looked up by that request (reverse index for cleanup).
         self._req_keys: dict[str, set[OffloadKey]] = {}
@@ -124,6 +124,7 @@ class AsyncLookupManager(ABC):
             queue.SimpleQueue()
         )
         self._need_to_drain: bool = False
+        self._completion_event: threading.Event | None = None
 
         self._thread = threading.Thread(
             target=self._worker,
@@ -202,10 +203,19 @@ class AsyncLookupManager(ABC):
         if in_flight_batch:
             self._lookup_queue.put(in_flight_batch)
 
+    def notify_on_completion(self, event: threading.Event) -> None:
+        """Wake the owner after the worker publishes a batch."""
+        self._completion_event = event
+
+    def cached_result(self, key: OffloadKey) -> bool | None:
+        """Read a drained verdict without adding another lookup or reference."""
+        state = self._lookup_state.get(key)
+        return state.result if state is not None else None
+
     def drain_results(self) -> None:
         """Apply pending worker results to _lookup_state.
 
-        Called from lookup(), flush(), and shutdown() on the scheduler thread.
+        Called by the scheduler or by the tier poller under the same lock.
         """
         while True:
             try:
@@ -308,3 +318,5 @@ class AsyncLookupManager(ABC):
             # Post the entire batch as one item — no lock needed.
             if results:
                 self._pending_results.put(results)
+                if self._completion_event is not None:
+                    self._completion_event.set()

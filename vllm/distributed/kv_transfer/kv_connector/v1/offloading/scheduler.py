@@ -60,6 +60,7 @@ from vllm.v1.kv_offload.base import (
     TierMatcher,
     make_offload_key,
 )
+from vllm.v1.kv_offload.tiering.manager import TieringOffloadingManager
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request, RequestStatus
@@ -576,6 +577,19 @@ class OffloadingConnectorScheduler:
             default=0,
         )
         self.manager: OffloadingManager = spec.get_manager()
+        groups = self.config.kv_group_configs
+        single_full_attention_group = (
+            len(groups) == 1
+            and groups[0].sliding_window_size_in_chunks is None
+            and not groups[0].is_eagle_group
+        )
+        self._event_driven_manager = (
+            self.manager
+            if isinstance(self.manager, TieringOffloadingManager)
+            and self.manager.event_driven_eic_loads
+            and single_full_attention_group
+            else None
+        )
         self._connector_stats = OffloadingConnectorStats()
         # The static config facts ride on the first stats payload of this
         # process. A Prometheus child holds the values it received, so one
@@ -783,7 +797,7 @@ class OffloadingConnectorScheduler:
 
     def _maximal_prefix_lookup(
         self,
-        keys: Iterable[OffloadKey],
+        keys: Sequence[OffloadKey],
         req_context: ReqContext,
         req: Request,
         group_config: GroupOffloadConfig,
@@ -793,6 +807,8 @@ class OffloadingConnectorScheduler:
         or None if the backend deferred a lookup."""
         hit_count = 0
         defer_lookup = False
+        retry = False
+        probed = len(keys)
         for local_idx, key in enumerate(keys):
             result = self.manager.lookup(key, req_context)
             match result:
@@ -809,8 +825,12 @@ class OffloadingConnectorScheduler:
                     # Don't break: keep scanning to let manager kick off
                     # async lookups (until a miss is detected).
                     defer_lookup = True
+                    retry = True
                 case LookupResult.MISS:
+                    probed = local_idx
                     break
+        if retry and self._event_driven_manager is not None:
+            self._event_driven_manager.track_demand_prefix(req_context, keys[:probed])
         return hit_count if not defer_lookup else None
 
     def _sliding_window_lookup(
@@ -1250,6 +1270,8 @@ class OffloadingConnectorScheduler:
         self._acquire_step()
 
         req_status = self._req_status[request.request_id]
+        if self._event_driven_manager is not None:
+            self._event_driven_manager.clear_demand_prefix(request.request_id)
         for group_state in req_status.group_states:
             group_state.block_ids.clear()
             # Restarting at token 0: offer every chunk again.
