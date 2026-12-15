@@ -133,6 +133,31 @@ def deep_select_topk(
 # ---------------------------------------------------------------------------
 
 
+def torch_row_topk(
+    logits: torch.Tensor,
+    row_ends: torch.Tensor,
+    out: torch.Tensor,
+    row_starts: torch.Tensor | None = None,
+) -> None:
+    """Ordered torch reference for decode and ragged/compressed prefill.
+
+    The attention consumer reduces values in the returned order. Appending
+    indices with atomics can change that order even without a score tie.
+    The output is request-relative, with -1 for any missing positions.
+    """
+    cols = torch.arange(logits.shape[1], device=logits.device)
+    outside = cols >= row_ends[:, None]
+    if row_starts is not None:
+        outside |= cols < row_starts[:, None]
+    scores = logits.masked_fill(outside, -torch.inf)
+    k = min(out.shape[1], scores.shape[1])
+    values, indices = scores.topk(k, dim=-1, sorted=True)
+    if row_starts is not None:
+        indices -= row_starts[:, None]
+    out[:, :k].copy_(torch.where(values == -torch.inf, -1, indices))
+    out[:, k:].fill_(-1)
+
+
 @functools.cache
 def get_indexer_topk(backend: str) -> "SparseIndexerTopk":
     return SparseIndexerTopk(backend)
@@ -357,18 +382,8 @@ class SparseIndexerTopk(torch.nn.Module):
             indices = top_k_ragged_transform(logits, offsets, row_ends, topk_tokens)
             topk_indices.copy_(indices)
         elif backend == "torch":
-            # Debug reference: mask everything past each row's end, then topk.
             row_ends = self._row_ends(seq_lens, next_n, logits.shape[0])
-            cols = torch.arange(logits.shape[1], device=logits.device)
-            masked = logits.masked_fill(
-                cols.unsqueeze(0) >= row_ends.unsqueeze(1), float("-inf")
-            )
-            indices = masked.topk(topk_tokens, dim=-1).indices
-            in_range = torch.arange(topk_tokens, device=logits.device).unsqueeze(
-                0
-            ) < row_ends.unsqueeze(1)
-            indices = torch.where(in_range, indices, -1)
-            topk_indices.copy_(indices)
+            torch_row_topk(logits, row_ends, topk_indices)
         elif backend == "aiter":
             from vllm._aiter_ops import rocm_aiter_ops
 

@@ -12,6 +12,7 @@ from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.layers.quantization.utils.humming.schema import (
     check_and_fallback_input_schema,
 )
+from vllm.utils.humming import humming_batch_invariant
 
 if TYPE_CHECKING:
     from vllm.utils.humming import BaseInputSchema, LayerConfig
@@ -160,7 +161,7 @@ def prepare_humming_linear_layer_config(
 def get_humming_linear_compute_config() -> str:
     return json.dumps(
         {
-            "use_batch_invariant": envs.VLLM_BATCH_INVARIANT,
+            "use_batch_invariant": humming_batch_invariant(),
             "use_f16_accum": envs.VLLM_HUMMING_USE_F16_ACCUM,
             "gemm_type": "dense",
         }

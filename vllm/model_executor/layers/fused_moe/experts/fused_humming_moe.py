@@ -66,7 +66,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.platforms import current_platform
 from vllm.scalar_type import ScalarType
-from vllm.utils.humming import create_humming_locks
+from vllm.utils.humming import create_humming_locks, humming_batch_invariant
 from vllm.utils.import_utils import has_humming
 from vllm.utils.platform_utils import num_compute_units
 from vllm.v1.worker.workspace import current_workspace_manager
@@ -160,21 +160,22 @@ class HummingExpertsBase(mk.FusedMoEExpertsModular):
     def init_humming_moe(self):
         from vllm.utils.humming import get_heuristics_config
 
+        invariant = humming_batch_invariant()
         self.compute_config = {
-            "use_batch_invariant": envs.VLLM_BATCH_INVARIANT,
+            "use_batch_invariant": invariant,
             "use_f16_accum": envs.VLLM_HUMMING_USE_F16_ACCUM,
             "gemm_type": self.humming_gemm_type().value,
         }
         self.w13_tuning_config = get_heuristics_config(
             layer_config=self.humming_configs["w13"],
             use_f16_accum=envs.VLLM_HUMMING_USE_F16_ACCUM,
-            use_batch_invariant=envs.VLLM_BATCH_INVARIANT,
+            use_batch_invariant=invariant,
             gemm_type=self.humming_gemm_type(),
         )
         self.w2_tuning_config = get_heuristics_config(
             layer_config=self.humming_configs["w2"],
             use_f16_accum=envs.VLLM_HUMMING_USE_F16_ACCUM,
-            use_batch_invariant=envs.VLLM_BATCH_INVARIANT,
+            use_batch_invariant=invariant,
             gemm_type=self.humming_gemm_type(),
         )
         self.compute_config_str = json.dumps(self.compute_config)

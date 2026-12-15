@@ -639,7 +639,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 output = torch.empty(
                     output_shape, dtype=input_tensor.dtype, device=input_tensor.device
                 )
-            use_deterministic_rs = envs.VLLM_BATCH_INVARIANT and world_size > 2
+            use_deterministic_rs = world_size > 2 and (
+                envs.VLLM_BATCH_INVARIANT or envs.VLLM_DETERMINISTIC_REDUCE_SCATTER
+            )
             if use_deterministic_rs:
                 # Reduce to a fixed root (0) for determinism
                 reduced = torch.empty_like(input_tensor)

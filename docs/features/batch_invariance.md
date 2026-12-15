@@ -15,6 +15,32 @@ Batch invariance is crucial for several use cases:
 - **Reinforcement Learning (RL)**: RL training often requires deterministic rollouts for reproducibility and stable training.
 - **Large-scale inference systems**: Systems that use vLLM as a component benefit from deterministic behavior for testing, validation, and consistency guarantees.
 
+## Humming GEMMs
+
+Set `VLLM_HUMMING_BATCH_INVARIANT=1` on every worker to select Humming's
+batch-invariant tuning for dense, grouped and expert projections. This can
+reduce variation from parallel reductions on Hopper. It leaves attention,
+sampling and other backends unchanged. It can cost throughput and does not
+guarantee equal model outputs when the attention context differs.
+The default is off. Global `VLLM_BATCH_INVARIANT=1` also enables this policy.
+
+## NCCL expert combine and sparse attention
+
+Set `VLLM_DETERMINISTIC_REDUCE_SCATTER=1` on every rank to enable the
+fixed-root NCCL path of `reduce_scatterv` for groups larger than two.
+With uneven DP splits, reducing each expert output directly to its destination
+can change the BF16 accumulation order as a request moves between ranks.
+Reducing to rank zero before scattering costs an extra buffer and data transfer.
+The default is off. The existing global batch-invariant mode also selects
+this path. Symmetric memory and other communication backends are unchanged.
+
+For DeepSeek V4.1 verification, `--sparse-indexer-topk-backend torch` applies
+the ordered reference selector to prefill and decode. It uses extra memory
+for masking and does not define a tie order across different PyTorch versions.
+With hybrid offloading, disabling bounded replay lets the connector restore
+sliding-window pages together with the long prefix. Recomputing only the
+last window can change the context available to earlier layers.
+
 ## Hardware Requirements
 
 Batch invariance is supported on the following platforms:
