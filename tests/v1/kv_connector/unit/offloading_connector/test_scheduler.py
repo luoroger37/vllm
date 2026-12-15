@@ -5957,3 +5957,30 @@ class TestMambaHybridOffloadServing:
             False,
         ]
         assert self._roundtrip_served_tokens(scheduler) == 16
+
+
+def test_mockcfs_decode_writeback_excludes_prompt_and_short_replies():
+    scheduler = _make_partial_tail_scheduler()
+    scheduler._l3_page = 64
+    scheduler.config = scheduler.config._replace(offload_prompt_only=False)
+    request = _make_partial_tail_request(scheduler, {"do_remote_prefill": True})
+    request.status = RequestStatus.RUNNING
+    request.num_prompt_tokens = 32
+    request.num_computed_tokens = 1055
+    request.block_hashes = [BlockHash(f"h{i}".encode()) for i in range(264)]
+    request.all_token_ids = list(range(1056))
+    state = scheduler._req_status["req"]
+    state.group_states[0].block_ids[:] = list(range(1, 67))
+    state.group_states[1].block_ids[:] = list(range(101, 167))
+    state.update_offload_keys()
+    _as_mock(scheduler.manager.prepare_store).side_effect = lambda keys, ctx: (
+        generate_store_output(keys)
+    )
+    output = SimpleNamespace(num_scheduled_tokens={"req": 1}, finished_req_ids=set())
+    request.num_output_tokens = 1023
+    request.num_tokens = 1055
+    assert not scheduler._build_store_jobs(output)
+    request.num_output_tokens = 1024
+    request.num_tokens = 1056
+    [job] = scheduler._build_store_jobs(output).values()
+    assert job.src_spec.block_ids.tolist() == list(range(3, 67))

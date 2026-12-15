@@ -27,3 +27,29 @@ def test_prune_once_and_never_readvertise_the_broken_suffix():
     key = make_offload_key(b"x", 0)
     ctx.set_offload_key_position(key, 65536)
     assert state.stored(ctx, [key], {0: 65536}) == list(range(1, 25))
+
+
+def test_append_only_publishes_newly_durable_samples():
+    state = L3Request([101, 102], 1024)
+    ctx = ReqContext("request")
+    prefix, suffix = (make_offload_key(bytes([i]), 0) for i in range(2))
+    ctx.set_offload_key_position(prefix, 1024)
+    ctx.set_offload_key_position(suffix, 2048)
+    state.stored(ctx, [prefix], {0: 1024})
+    assert state.stored(ctx, [suffix], {0: 1024}) == [102]
+
+
+def test_decode_yields_to_inflight_io():
+    from types import SimpleNamespace
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.events import (
+        mockcfs_request,
+    )
+    from vllm.v1.kv_offload.tiering.fs.mockcfs import MockCFSTierManager
+
+    ctx = ReqContext("decode", {"do_remote_prefill": True})
+    ctx.set_state(mockcfs_request(ctx, 64))
+    tier = SimpleNamespace(jobs={1: object()})
+    assert not MockCFSTierManager.should_cascade(tier, ctx)
+    tier.jobs.clear()
+    assert MockCFSTierManager.should_cascade(tier, ctx)

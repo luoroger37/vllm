@@ -61,6 +61,7 @@ from vllm.v1.kv_offload.base import (
     TierMatcher,
     make_offload_key,
 )
+from vllm.v1.kv_offload.tiering.l3 import SAMPLE, L3Request
 from vllm.v1.kv_offload.tiering.manager import TieringOffloadingManager
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput
@@ -565,8 +566,12 @@ class OffloadingConnectorScheduler:
         kv_cache_config: KVCacheConfig,
     ):
         self._l3_page = next(
-            (tier["index_block_size"] for tier in (spec.extra_config.get("secondary_tiers") or ())
-             if tier["type"] == "mockcfs"), None
+            (
+                tier["index_block_size"]
+                for tier in (spec.extra_config.get("secondary_tiers") or ())
+                if tier["type"] == "mockcfs"
+            ),
+            None,
         )
         self.config = SchedulerOffloadConfig.from_spec(
             spec, vllm_config, kv_cache_config
@@ -1870,6 +1875,16 @@ class OffloadingConnectorScheduler:
             if req_status is None:
                 continue
             req = req_status.req
+
+            if self._l3_page is not None:
+                l3 = req_status.req_context.get_state(L3Request)
+                assert l3 is not None
+                if l3.decode:
+                    if req.num_output_tokens < SAMPLE:
+                        continue
+                    # Do not re-offload the remote prefill. The normal
+                    # offload_prompt_only setting still controls D writeback.
+                    req_status.advance_stored_idx(req.num_prompt_tokens)
 
             if req.status is RequestStatus.FINISHED_ABORTED:
                 num_tokens_after_batch = req.num_computed_tokens

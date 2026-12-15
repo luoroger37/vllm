@@ -471,16 +471,27 @@ class OffloadingEventsTracker:
 
 def mockcfs_request(req: Request, block_size: int):
     """Snapshot sequence identity while the scheduler owns the prompt."""
-    from vllm.v1.kv_offload.tiering.l3 import L3Request, SAMPLE, sequence_samples
+    from vllm.v1.kv_offload.tiering.l3 import SAMPLE, L3Request, sequence_samples
 
-    hint = (req.kv_transfer_params or {}).get("l3_hit_hint", 0)
-    if type(hint) is not int or hint < 0 or hint > req.num_prompt_tokens or hint % SAMPLE:
+    params = req.kv_transfer_params or {}
+    if params.get("do_remote_prefill"):
+        # Mooncake supplies D's prompt. Only P publishes prefix hints.
+        return L3Request([], 0, decode=True)
+    hint = params.get("l3_hit_hint", 0)
+    if (
+        type(hint) is not int
+        or hint < 0
+        or hint > req.num_prompt_tokens
+        or hint % SAMPLE
+    ):
         raise ValueError("l3_hit_hint must be an aligned prefix length in tokens")
     by_block: dict[int, list[int]] = {}
     for feature in req.mm_features or ():
         identifier = feature.identifier
-        if not identifier or len(identifier) != 64 or not all(
-            c in "0123456789abcdefABCDEF" for c in identifier
+        if (
+            not identifier
+            or len(identifier) != 64
+            or not all(c in "0123456789abcdefABCDEF" for c in identifier)
         ):
             continue
         pos = feature.mm_position

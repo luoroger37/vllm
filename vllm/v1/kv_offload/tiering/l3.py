@@ -39,6 +39,7 @@ def sequence_samples(
 class L3Request:
     samples: list[int]
     hint: int
+    decode: bool = False
     failed_at: int | None = None
     emitted: int = 0
     confirmed: dict[int, int] = field(default_factory=dict)
@@ -53,12 +54,12 @@ class L3Request:
 
     def truncate(self, end: int) -> int | None:
         """Invalidate once before the next scheduler lookup, even on lost PUB."""
+        sample = (end - 1) // SAMPLE
+        self.hint = min(self.hint, sample * SAMPLE)
         if self.failed_at is not None:
             self.failed_at = min(self.failed_at, end)
             return None
         self.failed_at = end
-        sample = (end - 1) // SAMPLE
-        self.hint = min(self.hint, sample * SAMPLE)
         return self.samples[sample] if sample < len(self.samples) else None
 
     def stored(

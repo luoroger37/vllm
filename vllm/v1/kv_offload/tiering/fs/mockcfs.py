@@ -11,7 +11,12 @@ import httpx
 import zmq
 
 from vllm.logger import init_logger
-from vllm.v1.kv_offload.base import OffloadKey, OffloadingSpec, ReqContext, get_offload_group_idx
+from vllm.v1.kv_offload.base import (
+    OffloadingSpec,
+    OffloadKey,
+    ReqContext,
+    get_offload_group_idx,
+)
 from vllm.v1.kv_offload.tiering.base import JobId, JobResult, TransferJob
 from vllm.v1.kv_offload.tiering.fs.manager import (
     FileSystemTierManager,
@@ -23,7 +28,9 @@ logger = init_logger(__name__)
 
 
 class MockLookup(FsAsyncLookupManager):
-    def batch_lookup(self, keys: list[OffloadKey], req_context: ReqContext) -> Iterable[bool]:
+    def batch_lookup(
+        self, keys: list[OffloadKey], req_context: ReqContext
+    ) -> Iterable[bool]:
         if l3 := req_context.get_state(L3Request):
             l3.probes += len(keys)
         tier = self._tier
@@ -32,7 +39,11 @@ class MockLookup(FsAsyncLookupManager):
             return super().batch_lookup(keys, req_context)
         paths = [tier.relative(tier.file_mapper.get_file_name(key)) for key in keys]
         hits = tier.http.post("/exists", json=paths).raise_for_status().json()
-        if not isinstance(hits, list) or any(type(hit) is not bool for hit in hits):
+        if (
+            not isinstance(hits, list)
+            or len(hits) != len(paths)
+            or any(type(hit) is not bool for hit in hits)
+        ):
             raise ValueError("invalid MockCFS lookup response")
         return hits
 
@@ -67,12 +78,15 @@ class MockCFSTierManager(FileSystemTierManager):
         }
         if not self.strides:
             raise ValueError("MockCFS requires a full-attention group")
-        self.domain = dict(model_id=model_id, layout_key=layout_key, storage_domain=storage_domain)
+        self.domain = dict(
+            model_id=model_id, layout_key=layout_key, storage_domain=storage_domain
+        )
         self.min_tokens = min_tokens
         self.root = Path(root_dir)
         self.http = (
             httpx.Client(base_url=shared_url, timeout=30, trust_env=False)
-            if shared_url else None
+            if shared_url
+            else None
         )
         self.pub = None
         # The per-DP scheduler owns a single transfer job spanning all TP/PP
@@ -83,7 +97,9 @@ class MockCFSTierManager(FileSystemTierManager):
             self.pub.connect(event_endpoint)
         self.jobs: dict[JobId, TransferJob] = {}
         self.missing: set[JobId] = set()
-        super().__init__(offloading_spec, primary_kv_view, tier_type, root_dir, **kwargs)
+        super().__init__(
+            offloading_spec, primary_kv_view, tier_type, root_dir, **kwargs
+        )
 
     def relative(self, path: str) -> str:
         return Path(path).relative_to(self.root).as_posix()
@@ -122,6 +138,12 @@ class MockCFSTierManager(FileSystemTierManager):
                 raise error from exc
             raise
 
+    def should_cascade(self, req_context: ReqContext) -> bool:
+        # Decode writes may only use idle capacity. Reject them before
+        # create_store_job pins any primary pages.
+        l3 = req_context.get_state(L3Request)
+        return not (l3 and l3.decode and self.jobs)
+
     def submit_store(self, job_metadata: TransferJob) -> None:
         self.jobs[job_metadata.job_id] = job_metadata
         super().submit_store(job_metadata)
@@ -152,31 +174,79 @@ class MockCFSTierManager(FileSystemTierManager):
                 end = l3.position(ctx, list(job.keys)[kept])
                 sample = l3.truncate(end)
                 if missing and sample is not None and self.pub is not None:
-                    self.pub.send_json({**self.domain, "type": "L3_PRUNE_FROM", "broken_coarse_seq_hash": sample, "ts_ms": time.time_ns() // 1_000_000})
-                    logger.info("L3_PRUNE_FROM req=%s hash=%d end=%d kept=%d hint=%d",
-                                ctx.req_id, sample, end, kept, l3.hint)
-            elif (l3 and not job.is_promotion and result.success and self.pub is not None
-                  and (ctx.prompt_tokens or 0) >= self.min_tokens):
+                    self.pub.send_json(
+                        {
+                            **self.domain,
+                            "type": "L3_PRUNE_FROM",
+                            "broken_coarse_seq_hash": sample,
+                            "ts_ms": time.time_ns() // 1_000_000,
+                        }
+                    )
+                    logger.info(
+                        "L3_PRUNE_FROM req=%s hash=%d end=%d kept=%d hint=%d",
+                        ctx.req_id,
+                        sample,
+                        end,
+                        kept,
+                        l3.hint,
+                    )
+            elif l3 and job.is_promotion:
+                # These pages are already durable. Advance the prefix without
+                # advertising them again, so later writes can extend it.
+                l3.stored(ctx, job.keys, self.strides)
+            elif (
+                l3
+                and not l3.decode
+                and result.success
+                and self.pub is not None
+                and (ctx.prompt_tokens or 0) >= self.min_tokens
+            ):
                 for key in job.keys:
                     group = get_offload_group_idx(key)
                     if group in self.strides and l3.position(ctx, key) % SAMPLE == 0:
-                        logger.info("MockCFS sample req=%s group=%d end=%d path=%s", ctx.req_id, group,
-                                    l3.position(ctx, key), self.relative(self.file_mapper.get_file_name(key)))
+                        logger.info(
+                            "MockCFS sample req=%s group=%d end=%d path=%s",
+                            ctx.req_id,
+                            group,
+                            l3.position(ctx, key),
+                            self.relative(self.file_mapper.get_file_name(key)),
+                        )
                 delta = l3.stored(ctx, job.keys, self.strides)
                 if delta:
-                    self.pub.send_json({**self.domain, "type": "L3_STORED", "coarse_seq_hashes": delta, "ts_ms": time.time_ns() // 1_000_000})
-                    logger.info("L3_STORED req=%s delta=%d through=%d", ctx.req_id,
-                                len(delta), l3.emitted * SAMPLE)
+                    self.pub.send_json(
+                        {
+                            **self.domain,
+                            "type": "L3_STORED",
+                            "coarse_seq_hashes": delta,
+                            "ts_ms": time.time_ns() // 1_000_000,
+                        }
+                    )
+                    logger.info(
+                        "L3_STORED req=%s delta=%d through=%d",
+                        ctx.req_id,
+                        len(delta),
+                        l3.emitted * SAMPLE,
+                    )
             if job.is_promotion:
-                logger.info("MockCFS read req=%s keys=%d success=%s", ctx.req_id,
-                            len(job.keys), result.success)
+                logger.info(
+                    "MockCFS read req=%s keys=%d success=%s",
+                    ctx.req_id,
+                    len(job.keys),
+                    result.success,
+                )
             yield result
 
     def on_request_finished(self, req_context: ReqContext) -> None:
         super().on_request_finished(req_context)
         if l3 := req_context.get_state(L3Request):
-            logger.info("MockCFS req=%s hint=%d skipped=%d probes=%d failed_at=%s",
-                        req_context.req_id, l3.hint, l3.skipped, l3.probes, l3.failed_at)
+            logger.info(
+                "MockCFS req=%s hint=%d skipped=%d probes=%d failed_at=%s",
+                req_context.req_id,
+                l3.hint,
+                l3.skipped,
+                l3.probes,
+                l3.failed_at,
+            )
 
     def shutdown(self) -> None:
         super().shutdown()

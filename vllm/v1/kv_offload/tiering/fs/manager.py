@@ -221,10 +221,14 @@ class FileSystemTierManager(SecondaryTierManager):
         return LookupResult.HIT if result else LookupResult.MISS
 
     def _store(self, paths: list[str], offsets: list[int]) -> None:
-        batch_store_block(paths, self._primary_kv_view, offsets, self._block_size, self._use_o_direct)
+        batch_store_block(
+            paths, self._primary_kv_view, offsets, self._block_size, self._use_o_direct
+        )
 
     def _load(self, job_id: JobId, paths: list[str], offsets: list[int]) -> None:
-        batch_load_block(paths, self._primary_kv_view, offsets, self._block_size, self._use_o_direct)
+        batch_load_block(
+            paths, self._primary_kv_view, offsets, self._block_size, self._use_o_direct
+        )
 
     @override
     def submit_store(self, job_metadata: TransferJob) -> None:
