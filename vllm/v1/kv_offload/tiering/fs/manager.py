@@ -105,6 +105,7 @@ class FileSystemTierManager(SecondaryTierManager):
     """
 
     medium: ClassVar[Medium] = Medium.STORAGE
+    lookup_cls = FsAsyncLookupManager
 
     def __init__(
         self,
@@ -206,7 +207,7 @@ class FileSystemTierManager(SecondaryTierManager):
             thread_name_prefix="vllm_kv_py_fs",
         )
 
-        self._lookup_manager = FsAsyncLookupManager(tier=self, tier_type=self.tier_type)
+        self._lookup_manager = self.lookup_cls(tier=self, tier_type=self.tier_type)
 
     @override
     def on_new_request(self, req_context: ReqContext) -> RequestOffloadingContext:
@@ -219,18 +220,21 @@ class FileSystemTierManager(SecondaryTierManager):
             return LookupResult.RETRY
         return LookupResult.HIT if result else LookupResult.MISS
 
+    def _store(self, paths: list[str], offsets: list[int]) -> None:
+        batch_store_block(paths, self._primary_kv_view, offsets, self._block_size, self._use_o_direct)
+
+    def _load(self, job_id: JobId, paths: list[str], offsets: list[int]) -> None:
+        batch_load_block(paths, self._primary_kv_view, offsets, self._block_size, self._use_o_direct)
+
     @override
     def submit_store(self, job_metadata: TransferJob) -> None:
         keys = list(job_metadata.keys)
         if self.events is not None:
             self._store_job_keys[job_metadata.job_id] = keys
         task = functools.partial(
-            batch_store_block,
+            self._store,
             [self.file_mapper.get_file_name(key) for key in keys],
-            self._primary_kv_view,
             [int(cid) * self._block_size for cid in job_metadata.chunk_ids],
-            self._block_size,
-            self._use_o_direct,
         )
         self._job_block_counts[job_metadata.job_id] = len(keys)
         self._pool.enqueue_store(job_metadata.job_id, 1, [task])
@@ -248,13 +252,7 @@ class FileSystemTierManager(SecondaryTierManager):
 
         def load_task() -> None:
             try:
-                batch_load_block(
-                    paths,
-                    self._primary_kv_view,
-                    offsets,
-                    self._block_size,
-                    self._use_o_direct,
-                )
+                self._load(job_id, paths, offsets)
             except OSError as exc:
                 # Runs on the pool worker thread. Record how many blocks loaded
                 # before the failure so get_finished_jobs can keep them; this

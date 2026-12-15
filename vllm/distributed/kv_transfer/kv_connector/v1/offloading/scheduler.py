@@ -25,6 +25,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.events import (
     OffloadingEventGroupSpec,
     OffloadingEventsTracker,
     get_offloading_event_group_spec,
+    mockcfs_request,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     OffloadingConnectorStats,
@@ -563,6 +564,10 @@ class OffloadingConnectorScheduler:
         vllm_config: VllmConfig,
         kv_cache_config: KVCacheConfig,
     ):
+        self._l3_page = next(
+            (tier["index_block_size"] for tier in (spec.extra_config.get("secondary_tiers") or ())
+             if tier["type"] == "mockcfs"), None
+        )
         self.config = SchedulerOffloadConfig.from_spec(
             spec, vllm_config, kv_cache_config
         )
@@ -1228,6 +1233,8 @@ class OffloadingConnectorScheduler:
     def on_new_request(self, request: Request) -> None:
         """Called when a new request is added to the scheduler."""
         req_context = _create_req_context(request)
+        if self._l3_page is not None:
+            req_context.set_state(mockcfs_request(request, self._l3_page))
         with self._manager_locked():
             offloading_context = self.manager.on_new_request(req_context)
         req_status = RequestOffloadState(

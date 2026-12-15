@@ -178,3 +178,7 @@ SecondaryTierFactory.register_tier(
     "vllm.v1.kv_offload.tiering.eic",
     "EicTierManager",
 )
+
+SecondaryTierFactory.register_tier(
+    "mockcfs", "vllm.v1.kv_offload.tiering.fs.mockcfs", "MockCFSTierManager"
+)
