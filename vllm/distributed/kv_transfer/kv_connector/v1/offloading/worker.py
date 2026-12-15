@@ -298,7 +298,8 @@ class OffloadingConnectorWorker:
         for transfer_result in self.worker.get_finished():
             # we currently do not support job failures
             job_id = transfer_result.job_id
-            assert transfer_result.success
+            if not transfer_result.success:
+                raise RuntimeError(f"KV transfer job {job_id} failed on this worker")
             is_load = job_id in self._load_jobs
             if (
                 transfer_result.transfer_time is not None

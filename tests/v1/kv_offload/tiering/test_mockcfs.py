@@ -53,3 +53,111 @@ def test_decode_yields_to_inflight_io():
     assert not MockCFSTierManager.should_cascade(tier, ctx)
     tier.jobs.clear()
     assert MockCFSTierManager.should_cascade(tier, ctx)
+
+
+def test_failed_stage_never_acknowledges_store():
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    import pytest
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
+        OffloadingWorkerMetadata,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
+        OffloadingConnectorWorker,
+    )
+
+    worker = OffloadingConnectorWorker.__new__(OffloadingConnectorWorker)
+    worker.worker = Mock()
+    worker.worker.get_finished.return_value = [
+        SimpleNamespace(job_id=17, success=False)
+    ]
+    worker._connector_worker_meta = OffloadingWorkerMetadata()
+    with pytest.raises(RuntimeError, match="job 17 failed"):
+        worker.get_finished(set())
+    assert worker.build_connector_worker_meta() is None
+
+
+def test_batch_prefix_commits_only_complete_pages(tmp_path):
+    import httpx
+    import pytest
+
+    from vllm.v1.kv_offload.tiering.fs.mockcfs import MockCFSTierManager
+
+    m = MockCFSTierManager.__new__(MockCFSTierManager)
+    m.root = tmp_path
+    m.batch_io = True
+    m._block_size = 4
+    m.missing = set()
+    m._primary_kv_view = memoryview(bytearray(b"--------"))
+    paths = [str(tmp_path / f"{i}.bin") for i in range(2)]
+
+    def fetch(request):
+        assert request.url.path == "/read"
+        return httpx.Response(200, headers={"X-Pages": "1"}, content=b"abcd")
+
+    with httpx.Client(
+        base_url="http://pool", transport=httpx.MockTransport(fetch)
+    ) as m.http:
+        with pytest.raises(FileNotFoundError) as e:
+            m._load(7, paths, [4, 0])
+        assert e.value.num_succeeded == 1
+        assert e.value.filename == paths[1]
+        assert m.missing == {7}
+        assert bytes(m._primary_kv_view) == b"----abcd"
+
+
+def test_two_zmq_subscribers_and_replay_see_the_same_dp_batch():
+    from contextlib import ExitStack
+    from uuid import uuid4
+
+    import msgspec
+    import zmq
+
+    from vllm.distributed.kv_events import ZmqEventPublisher
+    from vllm.v1.kv_offload.tiering.fs.mockcfs import MockCFSTierManager
+
+    base = f"inproc://{uuid4()}"
+    m = MockCFSTierManager.__new__(MockCFSTierManager)
+    ctx = zmq.Context.instance()
+    with ExitStack() as stack:
+        m.pub = ZmqEventPublisher(
+            data_parallel_rank=3,
+            endpoint=base,
+            replay_endpoint=base + "-replay",
+            topic="l3",
+        )
+        stack.callback(m.pub.shutdown)
+        cfg = m.pub.get_publisher_config()
+        subscribers = [stack.enter_context(ctx.socket(zmq.SUB)) for _ in range(2)]
+        for sub in subscribers:
+            sub.setsockopt(zmq.SUBSCRIBE, b"l3")
+            sub.setsockopt(zmq.RCVTIMEO, 3000)
+            sub.connect(cfg.endpoint)
+        data = dict(model_id="m", layout_key="layout", storage_domain="pool")
+        events = [
+            dict(data, type="L3_STORED", ts_ms=2**42, coarse_seq_hashes=[2**64 - 1]),
+            dict(
+                data,
+                type="L3_PRUNE_FROM",
+                ts_ms=2**42 + 1,
+                broken_coarse_seq_hash=2**64 - 1,
+            ),
+        ]
+        live = []
+        for i, event in enumerate(events):
+            m._publish(event)
+            record = subscribers[0].recv_multipart()
+            assert record == subscribers[1].recv_multipart()
+            assert record[:2] == [b"l3", i.to_bytes(8, "big")]
+            assert msgspec.msgpack.decode(record[2])[1:] == [[event], 3]
+            live.append(record)
+        peer = stack.enter_context(ctx.socket(zmq.DEALER))
+        peer.setsockopt(zmq.RCVTIMEO, 3000)
+        assert cfg.replay_endpoint
+        peer.connect(cfg.replay_endpoint)
+        peer.send_multipart([b"", bytes(8)])
+        for record in live:
+            assert peer.recv_multipart() == [b"", *record]
+        assert peer.recv_multipart() == [b"", b"", b"\xff" * 8, b""]

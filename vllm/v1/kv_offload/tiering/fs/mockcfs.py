@@ -2,6 +2,7 @@
 """A shared filesystem tier. Only the scheduler publishes durable samples."""
 
 import errno
+import json
 import time
 from collections.abc import Iterable
 from dataclasses import replace
@@ -10,6 +11,7 @@ from pathlib import Path
 import httpx
 import zmq
 
+from vllm.distributed.kv_events import EventBatch, ZmqEventPublisher
 from vllm.logger import init_logger
 from vllm.v1.kv_offload.base import (
     OffloadingSpec,
@@ -66,6 +68,8 @@ class MockCFSTierManager(FileSystemTierManager):
         storage_domain: str,
         min_tokens: int = 4096,
         shared_url: str | None = None,
+        replay_endpoint: str | None = None,
+        batch_io: bool = False,
         **kwargs,
     ):
         if index_block_size <= 0 or SAMPLE % index_block_size or min_tokens < 0:
@@ -83,15 +87,34 @@ class MockCFSTierManager(FileSystemTierManager):
         )
         self.min_tokens = min_tokens
         self.root = Path(root_dir)
+        self.batch_io = batch_io
         self.http = (
-            httpx.Client(base_url=shared_url, timeout=30, trust_env=False)
+            httpx.Client(
+                base_url=shared_url,
+                timeout=60,
+                trust_env=False,
+                limits=httpx.Limits(
+                    max_connections=64,
+                    max_keepalive_connections=48,
+                    keepalive_expiry=120,
+                ),
+            )
             if shared_url
             else None
         )
         self.pub = None
         # The per-DP scheduler owns a single transfer job spanning all TP/PP
         # ranks. complete_store() gates cascade on pending_count == 0.
-        if config.parallel.rank == 0:
+        if config.parallel.rank == 0 and replay_endpoint is not None:
+            self.pub = ZmqEventPublisher(
+                data_parallel_rank=config.parallel.data_parallel_index,
+                endpoint=event_endpoint,
+                replay_endpoint=replay_endpoint,
+                topic="l3",
+                buffer_steps=16384,
+                max_queue_size=8192,
+            )
+        elif config.parallel.rank == 0:
             self.pub = zmq.Context.instance().socket(zmq.PUB)
             self.pub.setsockopt(zmq.LINGER, 0)
             self.pub.connect(event_endpoint)
@@ -101,12 +124,59 @@ class MockCFSTierManager(FileSystemTierManager):
             offloading_spec, primary_kv_view, tier_type, root_dir, **kwargs
         )
 
+    def _publish(self, event: dict) -> None:
+        if isinstance(self.pub, ZmqEventPublisher):
+            self.pub.publish(EventBatch(ts=time.time(), events=[event]))
+        else:
+            assert self.pub is not None
+            self.pub.send_json(event)
+
     def relative(self, path: str) -> str:
         return Path(path).relative_to(self.root).as_posix()
+
+    def _batch(self, paths: list[str], offsets: list[int], *, write: bool) -> None:
+        assert self.http is not None
+        size = self._block_size
+        limit = max(1, (16 << 20) // size)
+        view = self._primary_kv_view.cast("B")
+        done = 0
+        try:
+            for pos in range(0, len(paths), limit):
+                names = [self.relative(p) for p in paths[pos : pos + limit]]
+                indices = offsets[pos : pos + limit]
+                header = json.dumps(dict(paths=names, size=size)).encode() + b"\n"
+                if write:
+                    content = b"".join([header] + [view[i : i + size] for i in indices])
+                    self.http.post("/write", content=content).raise_for_status()
+                    done += len(names)
+                    continue
+                response = self.http.post("/read", content=header).raise_for_status()
+                data = memoryview(response.content)
+                count = response.headers.get("x-pages", "")
+                if (
+                    not count.isdecimal()
+                    or int(count) > len(names)
+                    or len(data) != int(count) * size
+                ):
+                    raise OSError(errno.EIO, "invalid MockCFS response")
+                for j in range(int(count)):
+                    offset = indices[j]
+                    view[offset : offset + size] = data[j * size : (j + 1) * size]
+                    done += 1
+                if int(count) != len(names):
+                    raise FileNotFoundError(errno.ENOENT, "MockCFS GC", paths[done])
+        except (OSError, httpx.HTTPError) as exc:
+            exc.num_succeeded = done
+            raise
 
     def _store(self, paths: list[str], offsets: list[int]) -> None:
         if self.http is None:
             return super()._store(paths, offsets)
+        if self.batch_io:
+            try:
+                return self._batch(paths, offsets, write=True)
+            except httpx.HTTPError as exc:
+                raise OSError(errno.EIO, str(exc)) from exc
         view = self._primary_kv_view.cast("B")
         for path, offset in zip(paths, offsets, strict=True):
             data = bytes(view[offset : offset + self._block_size])
@@ -116,6 +186,8 @@ class MockCFSTierManager(FileSystemTierManager):
         try:
             if self.http is None:
                 return super()._load(job_id, paths, offsets)
+            if self.batch_io:
+                return self._batch(paths, offsets, write=False)
             view = self._primary_kv_view.cast("B")
             for i, (path, offset) in enumerate(zip(paths, offsets, strict=True)):
                 try:
@@ -174,7 +246,7 @@ class MockCFSTierManager(FileSystemTierManager):
                 end = l3.position(ctx, list(job.keys)[kept])
                 sample = l3.truncate(end)
                 if missing and sample is not None and self.pub is not None:
-                    self.pub.send_json(
+                    self._publish(
                         {
                             **self.domain,
                             "type": "L3_PRUNE_FROM",
@@ -213,7 +285,7 @@ class MockCFSTierManager(FileSystemTierManager):
                         )
                 delta = l3.stored(ctx, job.keys, self.strides)
                 if delta:
-                    self.pub.send_json(
+                    self._publish(
                         {
                             **self.domain,
                             "type": "L3_STORED",
@@ -250,7 +322,9 @@ class MockCFSTierManager(FileSystemTierManager):
 
     def shutdown(self) -> None:
         super().shutdown()
-        if self.pub is not None:
+        if isinstance(self.pub, ZmqEventPublisher):
+            self.pub.shutdown()
+        elif self.pub is not None:
             self.pub.close()
         if self.http is not None:
             self.http.close()
