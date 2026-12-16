@@ -7,6 +7,7 @@ from collections.abc import Iterable
 from dataclasses import replace
 from typing import Any
 
+import vllm.envs as envs
 from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.config import KVEventsConfig, VllmConfig
 from vllm.distributed.aux_output_connector.connector import AuxOutputSchedulerConnector
@@ -17,7 +18,11 @@ from vllm.distributed.ec_transfer.ec_connector.base import (
 )
 from vllm.distributed.ec_transfer.ec_connector.factory import ECConnectorFactory
 from vllm.distributed.ec_transfer.ec_connector.metrics import ECConnectorStats
-from vllm.distributed.kv_events import AllBlocksCleared, EventPublisherFactory, KVEventBatch
+from vllm.distributed.kv_events import (
+    AllBlocksCleared,
+    EventPublisherFactory,
+    KVEventBatch,
+)
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.v1 import (
     KVConnectorBase_V1,
@@ -55,6 +60,7 @@ from vllm.v1.core.sched.request_queue import (
     create_request_queue,
 )
 from vllm.v1.core.sched.utils import check_stop, remove_all
+from vllm.v1.core.swa_host import SwaHostIndex, WindowPlan
 from vllm.v1.engine import EngineCoreEventType, EngineCoreOutput, EngineCoreOutputs
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
@@ -348,6 +354,33 @@ class Scheduler(SchedulerInterface):
         if hash_block_size is None:
             hash_block_size = block_size
         self.hash_block_size = hash_block_size
+        self.swa_host = None
+        slots = envs.VLLM_SWA_HOST_SLOTS
+        if slots:
+            pc = self.parallel_config
+            if not (
+                slots > 0
+                and vllm_config.use_v2_model_runner
+                and self.cache_config.enable_prefix_caching
+                and self.prefix_replay_group_ids == tuple(range(8))
+                and self.prefix_replay_tokens == 128
+                and all(
+                    g.kv_cache_spec.block_size == 32
+                    for g in kv_cache_config.kv_cache_groups[:8]
+                )
+                and kv_cache_config.prefix_cacheable_group_ids == (8,)
+                and block_size == 64
+                and hash_block_size in (32, 64)
+                and pc.tensor_parallel_size == pc.pipeline_parallel_size == 1
+                and self.pcp_world_size == self.dcp_world_size == 1
+                and not self.num_hash_lookahead_tokens
+            ):
+                raise ValueError(
+                    "VLLM_SWA_HOST_SLOTS requires a positive slot count and DSv4.1 "
+                    "V2 bounded-replay prefix caching with 8 SWA-32 groups, "
+                    "MLA-64 and TP/PP/CP=1"
+                )
+            self.swa_host = SwaHostIndex(slots, hash_block_size)
         self.kv_cache_manager = KVCacheManager(
             kv_cache_config=kv_cache_config,
             max_model_len=self.max_model_len,
@@ -701,6 +734,7 @@ class Scheduler(SchedulerInterface):
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         self.current_step += 1
+        swa_plan = WindowPlan() if self.swa_host is not None else None
         # NOTE(woosuk) on the scheduling algorithm:
         # There's no "decoding phase" nor "prefill phase" in the scheduler.
         # Each request just has the num_computed_tokens and
@@ -1108,6 +1142,7 @@ class Scheduler(SchedulerInterface):
                 load_kv_async = False
                 connector_prefix_cache_queries, connector_prefix_cache_hits = 0, 0
                 did_prefix_cache_lookup = False
+                host_slot = None
 
                 # Get already-cached tokens.
                 if request.num_computed_tokens == 0:
@@ -1228,6 +1263,13 @@ class Scheduler(SchedulerInterface):
                     window_loaded = bool(
                         num_external_computed_tokens
                     ) and self._load_restores_replay_window(request)
+                    if (
+                        self.swa_host is not None
+                        and not window_loaded
+                        and not load_kv_async
+                    ):
+                        host_slot = self.swa_host.lookup(request, num_computed_tokens)
+                        window_loaded = host_slot is not None
                     if (
                         not window_loaded
                         and 0 < num_computed_tokens <= self.prefix_replay_tokens
@@ -1462,6 +1504,17 @@ class Scheduler(SchedulerInterface):
                     if request.has_encoder_inputs:
                         self.encoder_cache_manager.free(request)
                     break
+
+                if host_slot is not None:
+                    # Reserve only after admission, before any writes for this step.
+                    assert self.swa_host is not None and swa_plan is not None
+                    self.swa_host.restore(
+                        swa_plan,
+                        self.kv_cache_manager,
+                        request,
+                        num_computed_tokens,
+                        host_slot,
+                    )
 
                 # KVTransfer: the connector uses this info to determine
                 # if a load is needed. Note that
@@ -1725,6 +1778,13 @@ class Scheduler(SchedulerInterface):
                 scheduled_encoder_inputs
             )
 
+        if self.swa_host is not None:
+            assert swa_plan is not None
+            for rid, count in num_scheduled_tokens.items():
+                self.swa_host.save(
+                    swa_plan, self.kv_cache_manager, self.requests[rid], count
+                )
+
         scheduler_output = SchedulerOutput(
             scheduled_new_reqs=new_reqs_data,
             scheduled_cached_reqs=cached_reqs_data,
@@ -1746,6 +1806,7 @@ class Scheduler(SchedulerInterface):
             new_block_ids_to_zero=self._get_new_block_ids_to_zero(),
             has_sync_kv_loads=has_sync_kv_loads,
             kv_cache_block_copies=pending_kv_cache_block_copies,
+            swa_host_plan=swa_plan,
             kv_connector_block_state=kv_connector_block_state,
             num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
             skip_drafts=not drafts_needed,
@@ -3247,6 +3308,8 @@ class Scheduler(SchedulerInterface):
             self.prev_step_scheduled_req_ids.clear()
 
         reset_successful = self.kv_cache_manager.reset_prefix_cache()
+        if reset_successful and self.swa_host is not None:
+            self.swa_host.slots.clear()
         if reset_running_requests and not reset_successful:
             raise RuntimeError(
                 "Failed to reset KV cache even when all the running requests are "

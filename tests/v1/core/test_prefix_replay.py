@@ -369,3 +369,170 @@ def test_kv_load_zeroing_respects_loaded_groups(is_async, loads_window):
             assert not new_ids & zeroed
         else:
             assert new_ids <= zeroed
+
+
+def _v41_config() -> KVCacheConfig:
+    swa = SlidingWindowMLASpec(
+        block_size=32,
+        num_kv_heads=1,
+        head_size=64,
+        dtype=torch.bfloat16,
+        sliding_window=128,
+        bounded_replay=True,
+    )
+    mla = FullAttentionSpec(
+        block_size=64, num_kv_heads=1, head_size=64, dtype=torch.bfloat16
+    )
+    return KVCacheConfig(
+        num_blocks=1024,
+        kv_cache_tensors=[],
+        kv_cache_groups=[KVCacheGroupSpec([f"swa_{i}"], swa) for i in range(8)]
+        + [KVCacheGroupSpec(["mla"], mla)],
+    )
+
+
+def _host_scheduler(
+    monkeypatch, slots: int, connector: MockKVConfig | None = None
+) -> Scheduler:
+    base = create_scheduler(
+        block_size=64, enable_prefix_caching=True, use_kv_connector=connector
+    )
+    config = base.vllm_config
+    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
+    monkeypatch.setenv("VLLM_SWA_HOST_SLOTS", str(slots))
+    return Scheduler(
+        vllm_config=config,
+        kv_cache_config=_v41_config(),
+        block_size=64,
+        hash_block_size=32,
+        log_stats=True,
+        structured_output_manager=StructuredOutputManager(config),
+    )
+
+
+def test_swa_host_mixed_batch(monkeypatch):
+    scheduler = _host_scheduler(monkeypatch, 1)
+    # Both prefixes remain in GPU MLA. Only the second SWA slot survives.
+    first = create_requests(2, num_tokens=512, block_size=32, max_tokens=1)
+    for r in first:
+        _prefill(scheduler, r)
+    for r in create_requests(2, num_tokens=576, block_size=32, req_ids=["x", "y"]):
+        scheduler.add_request(r)
+    out = scheduler.schedule()
+    rows = {r.req_id: r for r in out.scheduled_new_reqs}
+    assert rows["x"].num_computed_tokens == rows["x"].replay_start == 384
+    assert rows["y"].num_computed_tokens == 512
+    assert rows["y"].replay_start == 0
+    assert out.num_scheduled_tokens == {"x": 192, "y": 64}
+    assert out.swa_host_plan is not None
+    (load,) = out.swa_host_plan.loads
+    assert (load.req_id, load.end, load.slot) == ("y", 512, 0)
+    assert len(load.blocks) == 8
+    assert all(len(g) == 4 for g in load.blocks)
+    assert out.swa_host_plan.saves[0].req_id == "y"
+    assert not set(sum(load.blocks, [])) & set(sum(rows["x"].block_ids, []))
+
+
+def test_swa_host_lru_reset(monkeypatch):
+    scheduler = _host_scheduler(monkeypatch, 2)
+    warm = create_requests(3, num_tokens=512, block_size=32, max_tokens=1)
+    for r in warm[:2]:
+        _prefill(scheduler, r)
+    turns = create_requests(
+        3, num_tokens=513, block_size=32, max_tokens=1, req_ids=["x", "y", "z"]
+    )
+    scheduler.add_request(turns[0])
+    out = scheduler.schedule()
+    assert out.num_scheduled_tokens == {"x": 1}
+    scheduler.update_from_output(out, _step_output(out, [turns[0]]))
+    _prefill(scheduler, warm[2])
+    pool = scheduler.swa_host
+    assert pool is not None
+    assert [pool.lookup(t, 512) for t in turns] == [0, None, 1]
+    assert pool.lookup(turns[0], 511) is None
+    assert pool.lookup(turns[0], 256) is None
+    assert scheduler.reset_prefix_cache()
+    assert not pool.slots
+
+
+def test_swa_host_no_partial_snapshots(monkeypatch):
+    scheduler = _host_scheduler(monkeypatch, 2)
+    (r,) = create_requests(1, num_tokens=543, block_size=32, max_tokens=1)
+    _prefill(scheduler, r)
+    assert scheduler.swa_host is not None
+    assert not scheduler.swa_host.slots
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA page copies")
+def test_swa_host_copy_before_slot_reuse():
+    from vllm.v1.core.swa_host import WindowCopy, WindowPlan
+    from vllm.v1.worker.gpu.swa_host import SwaHostPool
+
+    # Stride across layers is larger than the live page. Neighboring bytes
+    # (e.g. another layer or group sharing the allocation) must not move.
+    config = _v41_config()
+    buffers = torch.randint(
+        0, 256, (8, config.num_blocks, 2, 32, 128), device="cuda", dtype=torch.uint8
+    )
+    caches = {f"swa_{i}": b[:, 0] for i, b in enumerate(buffers)}
+    pool = SwaHostPool(1, config, caches)
+    assert pool.host.is_pinned()
+    assert pool.host.numel() == 8 * 4 * 32 * 128
+
+    def item(name, start):
+        return WindowCopy(
+            name, 0, 512, [[start + 4 * g + i for i in (1, 3, 2, 0)] for g in range(8)]
+        )
+
+    expected = buffers.clone()
+    pool.begin(WindowPlan(saves={0: item("old", 1)}))
+    pool.finish()
+    buffers[:, :33, 0].zero_()
+    pool.begin(WindowPlan(loads=[item("hit", 1)], saves={0: item("new", 33)}))
+    pool.finish()
+    pool.begin(WindowPlan(loads=[item("hit2", 65), item("hit3", 97)]))
+    pool.finish()
+    for g in range(8):
+        i = 1 + 4 * g
+        expected[g, :i, 0].zero_()
+        expected[g, i + 4 : 33, 0].zero_()
+        for off in (64, 96):
+            expected[g, i + off : i + off + 4, 0] = expected[g, i + 32 : i + 36, 0]
+    assert torch.equal(buffers, expected)
+
+
+@pytest.mark.parametrize("has_window", [True, False])
+def test_host_window_on_synchronous_mla_load(monkeypatch, has_window):
+    # GPU MLA was evicted, but a local DRAM window can accompany a sync load.
+    scheduler = _host_scheduler(
+        monkeypatch, 1, MockKVConfig(matched_tokens=512, is_async=False)
+    )
+    scheduler.connector.get_loaded_kv_cache_group_ids = lambda request: (8,)
+    (req,) = create_requests(1, num_tokens=576, block_size=32)
+    host = scheduler.swa_host
+    assert host is not None
+    if has_window:
+        key = host.key(req, 512)
+        assert key is not None
+        host.slots[key] = 0
+    scheduler.add_request(req)
+    out = scheduler.schedule()
+    row = _new_req_data(out, req)
+    assert row.num_computed_tokens == (512 if has_window else 384)
+    assert row.replay_start == (0 if has_window else 384)
+    assert out.swa_host_plan is not None
+    assert [x.end for x in out.swa_host_plan.loads] == ([512] if has_window else [])
+
+
+def test_host_window_refuses_full_hit(monkeypatch):
+    scheduler = _host_scheduler(monkeypatch, 1)
+    (req,) = create_requests(1, num_tokens=512, block_size=32, max_tokens=1)
+    _prefill(scheduler, req)
+    assert scheduler.swa_host is not None
+    assert scheduler.swa_host.slots
+    # The warmed request already contains a generated token. Test a fresh
+    # request ending exactly at the cached boundary.
+    (repeat,) = create_requests(1, num_tokens=512, block_size=32, req_ids=["repeat"])
+    key = scheduler.swa_host.key(repeat, 512)
+    assert key in scheduler.swa_host.slots
+    assert scheduler.swa_host.lookup(repeat, 512) is None

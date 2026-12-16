@@ -691,3 +691,21 @@ def test_mixed_graph_rejects_sharded_workers(state, monkeypatch, parallel_field)
     monkeypatch.setenv("VLLM_DSV41_MIXED_REPLAY_GRAPH", "1")
     with pytest.raises(ValueError, match=parallel_field):
         DeepseekV41ModelState(cfg, state.model, None, DEVICE)
+
+
+def test_host_window_and_bounded_replay_same_prefill_batch(state):
+    """Two hits at 512. Only the row that missed its local window replays."""
+    state._replay_start_np[1] = 512 - WINDOW
+    b = _input_batch([32, WINDOW + 32], [544, 544], [True, True])
+    replay, build = _prepare(state, b, CUDAGraphMode.NONE)
+    assert replay is not None
+    expected = _slot_mappings(64 + WINDOW)
+    expected[1, 32 : 32 + WINDOW] = -1
+    assert torch.equal(state.builds[0].slot_mappings, expected)
+    assert state.builds[0].replay_start.tolist() == [0, 384]
+    rows = [*range(32), *range(64, 64 + WINDOW)]
+    assert build.batch.query_start_loc.tolist() == [0, 32, 32 + WINDOW]
+    assert torch.equal(build.slot_mappings, expected[:, rows])
+    assert torch.equal(build.batch.positions, b.positions[rows])
+    assert build.replay_start.tolist() == [0, 416]
+    assert state.builds[-1].replay_start.tolist() == [0, 384]

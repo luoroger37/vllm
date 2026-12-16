@@ -831,6 +831,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             cache for cache in kv_caches_dict.values() if cache.device == self.device
         ]
         self.model_state.initialize_kv_cache(self.kv_cache_config, self.block_tables)
+        self.swa_host = None
+        if slots := envs.VLLM_SWA_HOST_SLOTS:
+            from vllm.v1.worker.gpu.swa_host import SwaHostPool
+
+            self.swa_host = SwaHostPool(slots, self.kv_cache_config, kv_caches_dict)
         if is_profiling:
             self.kv_connector = NO_OP_KV_CONNECTOR
         else:
@@ -1360,6 +1365,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.kv_cache_config.num_blocks,
                 scheduler_output.kv_cache_block_copies,
             )
+        if scheduler_output.swa_host_plan is not None:
+            assert self.swa_host is not None
+            self.swa_host.begin(scheduler_output.swa_host_plan)
 
     def gather_batch_req_state(
         self, scheduler_output: SchedulerOutput, dummy_run: bool
@@ -2595,6 +2603,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         if defer_kv_finalize:
             self.kv_connector.finalize_step()
+        if self.swa_host is not None:
+            self.swa_host.finish()
         model_runner_output.ec_connector_output = ec_connector_output
 
         if (

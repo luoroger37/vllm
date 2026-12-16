@@ -555,6 +555,28 @@ workers only. They do not change the router protocol.
   is fenced. Cancelled writes cannot publish new secondary-tier checkpoints.
   Extra launches and fences may cost more than the contention saved.
 
+## Optional DSv4.1 host windows
+
+On a DSv4.1 prefill worker with prefix caching, the V2 model runner and
+`--swa-bounded-replay`, set `VLLM_SWA_HOST_SLOTS=32` to keep up to 32 exact
+sliding windows per local data-parallel rank. The default is `0` (disabled).
+Use TP, PP and context parallel sizes of one. Leave it off on Decode.
+The feature requires eight 32-token sliding groups with a 128-token window
+and one cacheable 64-token full-attention group.
+
+Only completed prefill boundaries aligned to 64 tokens are recorded. A
+matching local window can supply four pages per sliding group before a
+suffix runs. The cache neither changes prefix length nor advertises a hit.
+A missing or evicted window, a full hit that still needs logits, or a
+nonlocal asynchronous read retains native replay semantics. A P/D load
+that already restores the window needs no host copy.
+
+Each rank reserves pinned memory equal to the slot count times four times
+the sum of the layer page sizes across the sliding groups. Eviction only
+reuses a slot. The host windows are never sent to the offloading tiers.
+Measure local reuse, copy time and end-to-end latency for your prompts
+before enabling the option.
+
 ## Further Reading
 
 - [vLLM blog: KV Offloading Connector](https://vllm.ai/blog/2026-01-08-kv-offloading-connector) — motivation, architecture (DMA-based async transfer), and benchmarks (TTFT and throughput).

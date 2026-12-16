@@ -1,0 +1,67 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Private, bounded pinned memory for exact DSv4.1 SWA tails."""
+
+from collections.abc import Collection
+
+import numpy as np
+import torch
+
+from vllm import _custom_ops as ops
+from vllm.v1.core.swa_host import GROUPS, PAGE, WINDOW, WindowCopy, WindowPlan
+from vllm.v1.kv_cache_interface import KVCacheConfig
+
+
+class SwaHostPool:
+    def __init__(
+        self, capacity: int, config: KVCacheConfig, caches: dict[str, torch.Tensor]
+    ):
+        # Use actual layer views: BLHNC interleaves layers, and the backing
+        # allocation is shared with other groups. Never copy a whole stride.
+        bases, strides, sizes, indices = [], [], [], []
+        for i, group in enumerate(config.kv_cache_groups[:GROUPS]):
+            for name in group.layer_names:
+                view = caches[name]
+                assert view.size(0) == config.num_blocks and view[0].is_contiguous()
+                bases.append(view.data_ptr())
+                strides.append(view.stride(0) * view.element_size())
+                sizes.append(view[0].nbytes)
+                indices.append(i)
+        self.groups = np.array(indices)
+        self.base = np.array(bases, dtype=np.int64)[:, None]
+        self.stride = np.array(strides, dtype=np.int64)[:, None]
+        self.sizes = np.repeat(np.array(sizes, dtype=np.int64), WINDOW // PAGE)
+        offsets = self.sizes.cumsum()
+        self.host = torch.empty(
+            (capacity, int(offsets[-1])),
+            dtype=torch.uint8,
+            device="cpu",
+            pin_memory=True,
+        )
+        self.offsets = offsets - self.sizes + self.host.data_ptr()
+        self.pending: Collection[WindowCopy] = ()
+
+    def begin(self, plan: WindowPlan) -> None:
+        if plan.loads:
+            self._copy(plan.loads, load=True)
+        self.pending = plan.saves.values()
+
+    def finish(self) -> None:
+        if self.pending:
+            self._copy(self.pending, load=False)
+            self.pending = ()
+
+    def _copy(self, copies: Collection[WindowCopy], *, load: bool) -> None:
+        # Same stream as zeroing, inference and the drafter. Reads precede
+        # eviction writes, including when the slot is reused in this batch.
+        blocks = np.array([c.blocks for c in copies], dtype=np.int64)
+        slots = np.array([c.slot for c in copies], dtype=np.int64)
+        gpu = torch.from_numpy(
+            (self.base + blocks[:, self.groups] * self.stride).ravel()
+        )
+        cpu = torch.from_numpy(
+            (self.offsets + slots[:, None] * self.host.stride(0)).ravel()
+        )
+        sizes = torch.from_numpy(np.tile(self.sizes, len(copies)))
+        src, dst = (cpu, gpu) if load else (gpu, cpu)
+        ops.swap_blocks_batch(src, dst, sizes)
