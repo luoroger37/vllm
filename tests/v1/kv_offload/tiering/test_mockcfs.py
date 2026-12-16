@@ -182,16 +182,16 @@ def test_decode_only_advertises_complete_committed_extension():
     l3 = mockcfs_request(req, 64)
     l3.samples = mockcfs_request(req, 64, generated=True).samples
     assert l3.decode and l3.samples == sequence_samples(ids, 64)
-    l3.emitted = 4
-    l3.confirmed = {0: 4096, 1: 4096}
-    ctx = ReqContext("decode")
-    keys = [make_offload_key(bytes([idx]), g) for g in (0, 1) for idx in range(2)]
+    ctx = ReqContext("decode", prompt_tokens=4096)
+    keys = [make_offload_key(bytes([idx]), g) for g in (0, 1) for idx in range(6)]
     for i, key in enumerate(keys):
-        ctx.set_offload_key_position(key, (i % 2 + 5) * 1024)
+        ctx.set_offload_key_position(key, (i % 6 + 1) * 1024)
     strides = {0: 1024, 1: 1024}
-    assert not l3.stored(ctx, keys[:2], strides)
-    assert l3.stored(ctx, keys[2:3], strides) == l3.samples[4:5]
-    assert l3.stored(ctx, keys, strides) == l3.samples[5:]
+    # D's suffix can finish first. Group 1 still lacks its last prompt page.
+    assert not l3.stored(ctx, keys[4:6] + keys[10:], strides)
+    assert not l3.stored(ctx, keys[:4] + keys[6:9], strides)
+    assert l3.confirmed == {0: 6144, 1: 3072}
+    assert l3.stored(ctx, [keys[9]], strides) == l3.samples[4:]
     assert not l3.stored(ctx, keys, strides)
 
 

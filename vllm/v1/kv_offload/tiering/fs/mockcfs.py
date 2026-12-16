@@ -5,8 +5,9 @@ import errno
 import json
 import time
 import uuid
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import replace
+from itertools import chain
 from pathlib import Path
 
 import httpx
@@ -124,6 +125,7 @@ class MockCFSTierManager(FileSystemTierManager):
             self.pub.connect(event_endpoint)
         self.jobs: dict[JobId, TransferJob] = {}
         self.missing: set[JobId] = set()
+        self._verified_prompt: dict[JobId, list[OffloadKey]] = {}
         super().__init__(
             offloading_spec, primary_kv_view, tier_type, root_dir, **kwargs
         )
@@ -227,6 +229,32 @@ class MockCFSTierManager(FileSystemTierManager):
             for j in self.jobs.values()
         )
 
+    def _make_store_task(self, job: TransferJob) -> Callable[[], None]:
+        store = super()._make_store_task(job)
+        ctx = job.req_context
+        l3 = ctx.get_state(L3Request)
+        if self.pub is None or not l3 or not l3.prompt_keys:
+            return store
+
+        # Only the first D store takes the snapshot. Check the final, atomically
+        # published files on the I/O worker, bypassing hints and cached lookups.
+        keys, l3.prompt_keys = l3.prompt_keys, []
+
+        def store_and_check() -> None:
+            store()
+            try:
+                hits = self._lookup_manager.batch_lookup(keys, ctx)
+                self._verified_prompt[job.job_id] = [
+                    key for key, hit in zip(keys, hits, strict=True) if hit
+                ]
+            except (httpx.HTTPError, OSError) as exc:
+                # The suffix write succeeded. Keep its ACK pending behind the gap.
+                logger.warning(
+                    "Cannot confirm MockCFS prompt for %s: %s", ctx.req_id, exc
+                )
+
+        return store_and_check
+
     def submit_store(self, job_metadata: TransferJob) -> None:
         self.jobs[job_metadata.job_id] = job_metadata
         super().submit_store(job_metadata)
@@ -248,6 +276,7 @@ class MockCFSTierManager(FileSystemTierManager):
     def get_finished_jobs(self) -> Iterable[JobResult]:
         for result in super().get_finished_jobs():
             job = self.jobs.pop(result.job_id)
+            prompt = self._verified_prompt.pop(result.job_id, ())
             ctx = job.req_context
             l3 = ctx.get_state(L3Request)
             missing = job.job_id in self.missing
@@ -293,9 +322,14 @@ class MockCFSTierManager(FileSystemTierManager):
                             l3.position(ctx, key),
                             self.relative(self.file_mapper.get_file_name(key)),
                         )
-                delta = l3.stored(ctx, job.keys, self.strides)
+                delta = l3.stored(ctx, chain(prompt, job.keys), self.strides)
                 if delta:
-                    logger.info("L3_ACK req=%s decode=%s hashes=%s", ctx.req_id, l3.decode, delta)
+                    logger.info(
+                        "L3_ACK req=%s decode=%s hashes=%s",
+                        ctx.req_id,
+                        l3.decode,
+                        delta,
+                    )
                     self._publish(
                         {
                             **self.domain,

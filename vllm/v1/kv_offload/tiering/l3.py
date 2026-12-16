@@ -44,6 +44,7 @@ class L3Request:
     emitted: int = 0
     confirmed: dict[int, int] = field(default_factory=dict)
     pending: set[tuple[int, int]] = field(default_factory=set)
+    prompt_keys: list[OffloadKey] = field(default_factory=list)
     skipped: int = 0
     probes: int = 0
 
@@ -85,6 +86,12 @@ class L3Request:
         if self.failed_at is not None:
             through = min(through, self.failed_at - 1)
         count = min(through // SAMPLE, len(self.samples))
-        delta = self.samples[self.emitted : count]
+        first = self.emitted
+        if self.decode:
+            # P owns complete prompt checkpoints. This publication floor
+            # never contributes to the contiguous, confirmed prefix above.
+            assert ctx.prompt_tokens is not None
+            first = max(first, ctx.prompt_tokens // SAMPLE)
+        delta = self.samples[first:count]
         self.emitted = max(self.emitted, count)
         return delta

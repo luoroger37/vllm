@@ -1599,6 +1599,49 @@ def test_abort_queued_request_does_not_build_store_job(
     assert queued_req_id not in runner.connector_scheduler._req_status
 
 
+@pytest.mark.parametrize("confirmed_prompt", [8192, 8704])
+def test_decode_checkpoint_requires_durable_prompt(request_runner, confirmed_prompt):
+    """The remote prefill transfer does not acknowledge its last 512-token page."""
+    from vllm.v1.kv_offload.tiering.l3 import L3Request
+
+    runner = request_runner(
+        block_size=128,
+        blocks_per_chunk=4,
+        num_gpu_blocks=96,
+        async_scheduling=False,
+        extra_config_overrides={
+            "secondary_tiers": [{"type": "mockcfs", "index_block_size": 128}]
+        },
+    )
+    runner.new_request(
+        token_ids=list(range(8704)),
+        kv_transfer_params={"do_remote_prefill": True, "l3_hit_hint": 8192},
+    )
+    scheduler = runner.connector_scheduler
+    state = scheduler._req_status[str(runner.req_id)]
+    state.req.append_output_token_ids(list(range(8704, 9728)))
+    state.update_offload_keys()
+    output = SchedulerOutput.make_empty()
+    output.num_scheduled_tokens[state.req.request_id] = 0
+    scheduler._build_store_jobs(output)
+
+    ctx = state.req_context
+    l3 = ctx.get_state(L3Request)
+    assert l3 is not None and l3.decode
+    keys = state.group_states[0].offload_keys
+    assert ctx.get_offload_key_position(keys[17]) == 9216
+    assert l3.prompt_keys == keys[:17]
+    assert not l3.confirmed
+    strides = {0: 512}
+    assert not l3.stored(ctx, keys[: confirmed_prompt // 512], strides)
+    delta = l3.stored(ctx, [keys[17]], strides)
+    assert delta == (l3.samples[8:9] if confirmed_prompt == 8704 else [])
+    if confirmed_prompt == 8192:
+        assert l3.confirmed == {0: 8192}
+        assert l3.stored(ctx, [keys[16]], strides) == l3.samples[8:9]
+    assert not l3.stored(ctx, keys[:18], strides)
+
+
 def test_store_jobs_wait_for_missing_offload_key(request_runner):
     """Allocated chunks must wait until their block hash becomes available."""
     block_size = 4

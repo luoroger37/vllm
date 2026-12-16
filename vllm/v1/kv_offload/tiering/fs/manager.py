@@ -17,7 +17,7 @@ File naming:  <base_path>_r<rank>/<hhh>/<hh>_g<group_idx>/<hash_hex>.bin
 import functools
 import json
 import os
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING, ClassVar
 
 try:
@@ -230,17 +230,19 @@ class FileSystemTierManager(SecondaryTierManager):
             paths, self._primary_kv_view, offsets, self._block_size, self._use_o_direct
         )
 
+    def _make_store_task(self, job: TransferJob) -> Callable[[], None]:
+        return functools.partial(
+            self._store,
+            [self.file_mapper.get_file_name(key) for key in job.keys],
+            [int(cid) * self._block_size for cid in job.chunk_ids],
+        )
+
     @override
     def submit_store(self, job_metadata: TransferJob) -> None:
-        keys = list(job_metadata.keys)
         if self.events is not None:
-            self._store_job_keys[job_metadata.job_id] = keys
-        task = functools.partial(
-            self._store,
-            [self.file_mapper.get_file_name(key) for key in keys],
-            [int(cid) * self._block_size for cid in job_metadata.chunk_ids],
-        )
-        self._job_block_counts[job_metadata.job_id] = len(keys)
+            self._store_job_keys[job_metadata.job_id] = list(job_metadata.keys)
+        task = self._make_store_task(job_metadata)
+        self._job_block_counts[job_metadata.job_id] = len(job_metadata.keys)
         self._pool.enqueue_store(job_metadata.job_id, 1, [task])
 
     @override
