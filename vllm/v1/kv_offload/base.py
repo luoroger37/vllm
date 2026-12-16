@@ -655,6 +655,7 @@ class TransferResult:
     success: bool
     transfer_size: int | None = None
     transfer_time: float | None = None
+    cancelled: bool = False
 
 
 class OffloadingWorker(ABC):

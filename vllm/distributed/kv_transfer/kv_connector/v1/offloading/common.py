@@ -86,6 +86,7 @@ class OffloadingWorkerMetadata(KVConnectorWorkerMetadata):
 
     completed_jobs: dict[int, int] = field(default_factory=dict)
     transfer_stats: TransferStats = field(default_factory=TransferStats)
+    cancelled_stores: set[int] = field(default_factory=set)
 
     def mark_completed(self, job_id: int) -> None:
         """Record a transfer job completion from this worker."""
@@ -102,5 +103,6 @@ class OffloadingWorkerMetadata(KVConnectorWorkerMetadata):
 
         return OffloadingWorkerMetadata(
             completed_jobs=merged,
+            cancelled_stores=self.cancelled_stores | other.cancelled_stores,
             transfer_stats=self.transfer_stats.aggregate(other.transfer_stats),
         )

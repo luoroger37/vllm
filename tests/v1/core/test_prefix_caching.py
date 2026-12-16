@@ -1086,6 +1086,7 @@ def test_host_receive_completion_without_spill_metadata(failed):
     connector = object.__new__(HiSparseConnector)
     connector.connector_scheduler = scheduler
     composite = object.__new__(MultiConnector)
+    composite._split_pcp_completions = False
     composite._connectors = (connector,)
     composite.update_connector_output(
         KVConnectorOutput(
@@ -6586,3 +6587,89 @@ def test_get_unhashed_block_ids_all_groups():
     )
 
     assert blocks.get_unhashed_block_ids_all_groups() == [[1, 4], []]
+
+
+def _premix_pool(tokens=128):
+    from vllm.v1.core.premix import PremixIndex
+
+    req = make_request("joint", list(range(tokens)), 32, sha256)
+    pool = BlockPool(
+        num_gpu_blocks=100,
+        enable_caching=True,
+        hash_block_size=32,
+        enable_kv_cache_events=True,
+    )
+    pool.premix = PremixIndex()
+    groups = []
+    for group, bs in enumerate([32] * 8 + [64]):
+        blocks = pool.get_new_blocks(tokens // bs)
+        pool.cache_full_blocks(req, blocks, 0, len(blocks), bs, group)
+        groups.append(blocks)
+    pool.take_events()
+    pool.free_blocks(b for pages in groups for b in pages)
+    return pool, groups
+
+
+@pytest.mark.parametrize("group", range(9))
+def test_premix_evict_one_dependency(group):
+    pool, groups = _premix_pool()
+    pool.evict_blocks({groups[group][-1].block_id})
+    # Window 128 includes the first 64 tokens. Window 64 still owns those.
+    assert all(b.block_hash is not None for g in groups for b in g[: len(g) // 2])
+    assert all(b.block_hash is None for g in groups for b in g[len(g) // 2 :])
+    removed = pool.take_events()
+    assert len(removed) == 17
+    assert all(isinstance(e, BlockRemoved) for e in removed)
+    assert sum(e.group_idx == 8 for e in removed) == 1
+    assert pool.get_num_free_blocks() == 99
+    assert pool.free_block_queue.fake_free_list_head.next_free_block.block_hash is None
+    pages = pool.get_new_blocks(99)
+    assert len({p.block_id for p in pages}) == 99
+    pool.free_blocks(pages)
+    assert pool.get_num_free_blocks() == 99
+    assert not pool.premix.windows and not pool.premix.owners
+    assert not pool.premix.parents and not pool.premix.children
+
+
+def test_premix_defers_active_dependents():
+    pool, groups = _premix_pool()
+    held = [groups[8][-1], groups[0][-1]]
+    pool.touch(held)
+    pool.evict_blocks({groups[5][-1].block_id})
+    assert all(b.ref_cnt == 1 and b.block_hash is not None for b in held)
+    assert all(e.group_idx != 8 for e in pool.take_events())
+    assert pool.get_num_free_blocks() == 97
+    pool.free_blocks(held)
+    assert all(b.ref_cnt == 0 and b.block_hash is None for b in held)
+    assert sum(e.group_idx == 8 for e in pool.take_events()) == 1
+    assert not pool.premix.pending and pool.get_num_free_blocks() == 99
+
+
+def test_premix_last_copy_and_reset():
+    pool, groups = _premix_pool()
+    duplicate = pool.get_new_blocks(1)[0]
+    tail = groups[4][-1]
+    pool._insert_block_hash(tail.block_hash, duplicate, num_tokens=128)
+    pool.free_blocks([duplicate])
+    pool.evict_blocks({tail.block_id})
+    assert groups[8][-1].block_hash is not None
+    assert pool.take_events() == []
+    pool.evict_blocks({duplicate.block_id})
+    assert sum(e.group_idx == 8 for e in pool.take_events()) == 1
+    assert pool.reset_prefix_cache()
+    assert not pool.premix.owners and not pool.premix.windows
+
+
+def test_premix_leaf_first_and_reuse():
+    pool, groups = _premix_pool(192)
+    root, middle, tail = groups[8]
+    assert (
+        pool.premix.priority(tail)
+        < pool.premix.priority(middle)
+        < pool.premix.priority(root)
+    )
+    before = pool.premix.priority(tail)
+    pool.touch([tail])
+    pool.free_blocks([tail])
+    assert before < pool.premix.priority(tail)
+    assert pool.premix.priority(groups[1][-1]) == pool.premix.priority(tail)

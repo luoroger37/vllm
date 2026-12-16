@@ -28,6 +28,7 @@ from vllm.v1.kv_offload.base import (
 )
 from vllm.v1.kv_offload.cpu.host_register import host_register, host_unregister
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
+from vllm.v1.kv_offload.cpu.store_gate import GatedStores, StoreGate
 from vllm.v1.kv_offload.cpu.swap_blocks_triton import (
     THRESHOLD_BYTES,
     swap_blocks_batch,
@@ -567,7 +568,12 @@ class SingleDirectionOffloadingHandler:
         return block_bases_src[writer_mask], block_bases_dst[writer_mask]
 
     def transfer_async(
-        self, job_id: int, src_spec: LoadStoreSpec, dst_spec: LoadStoreSpec
+        self,
+        job_id: int,
+        src_spec: LoadStoreSpec,
+        dst_spec: LoadStoreSpec,
+        *,
+        producer: torch.cuda.Event | None = None,
     ) -> bool:
         assert isinstance(src_spec, BlockIDsLoadStoreSpec)
         assert isinstance(dst_spec, BlockIDsLoadStoreSpec)
@@ -697,7 +703,10 @@ class SingleDirectionOffloadingHandler:
         # the step that allocates it for the load and cannot retract zeroing
         # shipped in an earlier step for a since-reallocated block; with async
         # scheduling nothing else orders that zeroing against this copy.
-        stream.wait_stream(current_platform.current_stream())
+        if producer is None:
+            stream.wait_stream(current_platform.current_stream())
+        else:
+            stream.wait_event(producer)
         if self._transfers:
             last_transfer: Transfer = self._transfers[-1]
             last_event = last_transfer.end_event
@@ -877,10 +886,20 @@ class CPUOffloadingWorker(OffloadingWorker):
             host_memory_is_pinned=host_memory_is_pinned,
             skip_store_copies=skip_store_copies,
         )
-        self._store_handler = make_handler(gpu_to_cpu=True)
+        self._store_handler: SingleDirectionOffloadingHandler | GatedStores = (
+            make_handler(gpu_to_cpu=True)
+        )
         self._load_handler = make_handler(gpu_to_cpu=False)
         # Own stream, so expedited loads do not queue behind regular loads.
         self._expedited_load_handler = make_handler(gpu_to_cpu=False)
+
+    def enable_store_gate(self, gate: StoreGate) -> None:
+        assert isinstance(self._store_handler, SingleDirectionOffloadingHandler)
+        self._store_handler = GatedStores(self._store_handler, gate)
+
+    def cancel_stores(self, job_ids: set[int]) -> None:
+        assert isinstance(self._store_handler, GatedStores)
+        self._store_handler.cancel(job_ids)
 
     def submit_store(
         self, job_id: int, src_spec: GPULoadStoreSpec, dst_spec: LoadStoreSpec

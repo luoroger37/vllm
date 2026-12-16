@@ -526,6 +526,35 @@ end at an attention-chunk boundary for every chunked-local cache group. Otherwis
 the connector keeps the GPU prefix and recomputes the remaining tokens. Requests
 with no GPU-local prefix, or with a chunk-aligned prefix, can still reuse CPU KV.
 
+## Experimental joint eviction and store scheduling
+
+Both options are independent and off by default. Enable them on the prefill
+workers only. They do not change the router protocol.
+
+* Set `VLLM_PREMIX_L1=1` for a shared prefix cache with a 32-token hash
+  granularity, eight SWA groups (32-token pages, 128-token windows), and a
+  64-token full-attention group at index 8. Each cached endpoint links the
+  full-attention page to its retained SWA window. Losing the last copy of a
+  dependency invalidates idle, unshared pages through the normal removal
+  event path. Referenced and reuse-watched pages keep their lifetime.
+  Leaf and lower-reuse endpoints are released first within a release batch.
+  An interior full-attention page can also be needed by a longer prefix.
+  Compare actual cache hits and first-token latency before enabling this.
+* To prioritize expedited H2D restores and Mooncake sends over speculative
+  D2H stores, merge the following fields into the outer `MultiConnector`
+  `kv_connector_extra_config` alongside `connectors`. The offloading
+  connector must use the CPU transfer worker.
+
+    ```json
+    {"pause_gated_stores": true, "chunk_blocks": 16, "store_max_defer_ms": 200}
+    ```
+
+  Each slice contains up to `chunk_blocks` GPU pages from one cache group.
+  The default is 16. The cumulative pause limit per write defaults to 200 ms.
+  A flush or an expired wait cancels unfinished writes after the current DMA
+  is fenced. Cancelled writes cannot publish new secondary-tier checkpoints.
+  Extra launches and fences may cost more than the contention saved.
+
 ## Further Reading
 
 - [vLLM blog: KV Offloading Connector](https://vllm.ai/blog/2026-01-08-kv-offloading-connector) — motivation, architecture (DMA-based async transfer), and benchmarks (TTFT and throughput).

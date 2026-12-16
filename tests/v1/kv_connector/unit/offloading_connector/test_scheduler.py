@@ -6027,3 +6027,37 @@ def test_mockcfs_decode_writeback_excludes_prompt_and_short_replies():
     request.num_tokens = 1056
     [job] = scheduler._build_store_jobs(output).values()
     assert job.src_spec.block_ids.tolist() == list(range(3, 67))
+
+
+def test_cancelled_store_releases_tier_buffers_without_cascade(monkeypatch):
+    """A cancelled writer vetoes publication even when its peer succeeded."""
+    scheduler, manager = _make_tiering_engine_scheduler([{"type": "example"}])
+    try:
+        submitted = []
+        monkeypatch.setattr(
+            manager.secondary_tiers[0], "submit_store", submitted.append
+        )
+        ids = _store_in_flight(scheduler)
+        connector = scheduler.connector.connector_scheduler
+        for i in ids:
+            connector._jobs[i].pending_count = 2
+        primary = manager.primary_tier
+        assert primary._num_write_pending_chunks > 0
+        for cancelled in (ids, set()):
+            scheduler.update_from_output(
+                scheduler.schedule(),
+                create_model_runner_output(
+                    [],
+                    kv_connector_worker_meta=OffloadingWorkerMetadata(
+                        completed_jobs=dict.fromkeys(ids, 1), cancelled_stores=cancelled
+                    ),
+                ),
+            )
+            if cancelled:
+                assert primary._num_write_pending_chunks > 0
+        assert not submitted
+        assert primary._num_write_pending_chunks == 0
+        assert not connector._jobs
+        assert not connector._block_id_to_pending_jobs
+    finally:
+        scheduler.shutdown()

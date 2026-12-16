@@ -252,6 +252,10 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             self._ktc_kv_transfer_config.append(temp_config.kv_transfer_config)
 
         assert vllm_config.kv_transfer_config is not None
+        if role == KVConnectorRole.WORKER:
+            self._configure_store_gate(
+                vllm_config.kv_transfer_config.kv_connector_extra_config
+            )
         self._all_support_hma = MultiConnector.all_children_support_hma(
             vllm_config.kv_transfer_config
         )
@@ -295,6 +299,31 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             self._pending_prefill_owners: dict[PrefillTransfer, set[int]] = {}
             self._local_offload_jobs: dict[int, PrefillTransfer] = {}
             self._local_sender_results: set[str] = set()
+
+    def _configure_store_gate(self, config: dict[str, Any]) -> None:
+        enabled = config.get("pause_gated_stores", False)
+        if not isinstance(enabled, bool):
+            raise ValueError("pause_gated_stores must be a boolean")
+        if not enabled:
+            return
+
+        from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import (
+            mooncake_connector,
+        )
+        from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
+            OffloadingConnector,
+        )
+        from vllm.v1.kv_offload.cpu.store_gate import StoreGate
+
+        self.store_gate = StoreGate(
+            config.get("chunk_blocks", 16), config.get("store_max_defer_ms", 200)
+        )
+        for child in self._connectors:
+            if isinstance(
+                child, (OffloadingConnector, mooncake_connector.MooncakeConnector)
+            ):
+                assert child.connector_worker is not None
+                child.connector_worker.store_gate = self.store_gate
 
     @property
     def sub_connectors(self) -> list[KVConnectorBase_V1]:

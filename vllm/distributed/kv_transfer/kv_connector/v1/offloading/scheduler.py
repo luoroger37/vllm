@@ -94,6 +94,7 @@ class TransferJobStatus:
     deferred_fence_block_ids: list[int] | None = None
     # Store source blocks fenced when the transfer is created.
     fenced_block_ids: list[int] | None = None
+    cancelled: bool = False
 
 
 class GroupOffloadConfig(NamedTuple):
@@ -1317,7 +1318,9 @@ class OffloadingConnectorScheduler:
         if self._l3_page is not None and num_hit_tokens is not None:
             logger.info(
                 "L3_LOOKUP req=%s local=%d external=%d",
-                request.request_id, num_computed_tokens, num_hit_tokens,
+                request.request_id,
+                num_computed_tokens,
+                num_hit_tokens,
             )
         req_status.update_num_hit_chunks(num_computed_tokens + (num_hit_tokens or 0))
 
@@ -2367,6 +2370,7 @@ class OffloadingConnectorScheduler:
                 )
                 continue
             job_status = self._jobs[job_id]
+            job_status.cancelled |= job_id in meta.cancelled_stores
             job_status.pending_count -= count
             if job_status.pending_count > 0:
                 continue
@@ -2374,7 +2378,12 @@ class OffloadingConnectorScheduler:
 
             req_status = self._req_status[job_status.req_id]
             if job_status.is_store:
-                self.manager.complete_store(job_status.keys, req_status.req_context)
+                if job_status.cancelled:
+                    self.manager.complete_store(
+                        job_status.keys, req_status.req_context, success=False
+                    )
+                else:
+                    self.manager.complete_store(job_status.keys, req_status.req_context)
             else:
                 self.manager.complete_load(job_status.keys, req_status.req_context)
                 if self._chunks_being_loaded:
