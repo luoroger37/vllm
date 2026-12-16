@@ -1314,6 +1314,11 @@ class OffloadingConnectorScheduler:
                     req_status.deferred_lookup_start_time = lookup_start
             else:
                 self._maybe_observe_lookup_async_delay(req_status)
+        if self._l3_page is not None and num_hit_tokens is not None:
+            logger.info(
+                "L3_LOOKUP req=%s local=%d external=%d",
+                request.request_id, num_computed_tokens, num_hit_tokens,
+            )
         req_status.update_num_hit_chunks(num_computed_tokens + (num_hit_tokens or 0))
 
         sync_load = self._reserve_sync_load(
@@ -1880,8 +1885,19 @@ class OffloadingConnectorScheduler:
                 l3 = req_status.req_context.get_state(L3Request)
                 assert l3 is not None
                 if l3.decode:
-                    if req.num_output_tokens < SAMPLE:
+                    if self.config.offload_prompt_only or req.num_output_tokens < SAMPLE:
                         continue
+                    if req.num_tokens // SAMPLE > len(l3.samples):
+                        # Only accepted tokens have durable block hashes. The
+                        # completion watermark is advanced by actual write ACKs.
+                        l3.samples = mockcfs_request(
+                            req, self._l3_page, generated=True
+                        ).samples
+                        if not l3.confirmed:
+                            l3.emitted = req.num_prompt_tokens // SAMPLE
+                            for group in self.config.kv_group_configs:
+                                size = group.tokens_per_chunk
+                                l3.confirmed[group.group_idx] = req.num_prompt_tokens // size * size
                     # Do not re-offload the remote prefill. The normal
                     # offload_prompt_only setting still controls D writeback.
                     req_status.advance_stored_idx(req.num_prompt_tokens)

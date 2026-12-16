@@ -4,6 +4,7 @@
 import errno
 import json
 import time
+import uuid
 from collections.abc import Iterable
 from dataclasses import replace
 from pathlib import Path
@@ -70,8 +71,11 @@ class MockCFSTierManager(FileSystemTierManager):
         shared_url: str | None = None,
         replay_endpoint: str | None = None,
         batch_io: bool = False,
+        replay_steps: int = 16384,
         **kwargs,
     ):
+        if not 1 <= replay_steps <= 16384:
+            raise ValueError("invalid MockCFS replay window")
         if index_block_size <= 0 or SAMPLE % index_block_size or min_tokens < 0:
             raise ValueError("invalid MockCFS block size or admission threshold")
         config = offloading_spec.config
@@ -110,8 +114,8 @@ class MockCFSTierManager(FileSystemTierManager):
                 data_parallel_rank=config.parallel.data_parallel_index,
                 endpoint=event_endpoint,
                 replay_endpoint=replay_endpoint,
-                topic="l3",
-                buffer_steps=16384,
+                topic=f"l3/{uuid.uuid4().hex}",
+                buffer_steps=replay_steps,
                 max_queue_size=8192,
             )
         elif config.parallel.rank == 0:
@@ -214,7 +218,14 @@ class MockCFSTierManager(FileSystemTierManager):
         # Decode writes may only use idle capacity. Reject them before
         # create_store_job pins any primary pages.
         l3 = req_context.get_state(L3Request)
-        return not (l3 and l3.decode and self.jobs)
+        if not l3 or not l3.decode:
+            return True
+        # Never preempt a promotion. Allow bounded same-DP decode writes
+        # to overlap so that consecutive checkpoints do not drop each other.
+        return len(self.jobs) < 32 and all(
+            not j.is_promotion and j.req_context.get_state(L3Request).decode
+            for j in self.jobs.values()
+        )
 
     def submit_store(self, job_metadata: TransferJob) -> None:
         self.jobs[job_metadata.job_id] = job_metadata
@@ -268,10 +279,9 @@ class MockCFSTierManager(FileSystemTierManager):
                 l3.stored(ctx, job.keys, self.strides)
             elif (
                 l3
-                and not l3.decode
                 and result.success
                 and self.pub is not None
-                and (ctx.prompt_tokens or 0) >= self.min_tokens
+                and (l3.decode or (ctx.prompt_tokens or 0) >= self.min_tokens)
             ):
                 for key in job.keys:
                     group = get_offload_group_idx(key)
@@ -285,6 +295,7 @@ class MockCFSTierManager(FileSystemTierManager):
                         )
                 delta = l3.stored(ctx, job.keys, self.strides)
                 if delta:
+                    logger.info("L3_ACK req=%s decode=%s hashes=%s", ctx.req_id, l3.decode, delta)
                     self._publish(
                         {
                             **self.domain,

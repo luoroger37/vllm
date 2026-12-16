@@ -49,7 +49,7 @@ def test_decode_yields_to_inflight_io():
 
     ctx = ReqContext("decode", {"do_remote_prefill": True})
     ctx.set_state(mockcfs_request(ctx, 64))
-    tier = SimpleNamespace(jobs={1: object()})
+    tier = SimpleNamespace(jobs={1: SimpleNamespace(is_promotion=True)})
     assert not MockCFSTierManager.should_cascade(tier, ctx)
     tier.jobs.clear()
     assert MockCFSTierManager.should_cascade(tier, ctx)
@@ -161,3 +161,50 @@ def test_two_zmq_subscribers_and_replay_see_the_same_dp_batch():
         for record in live:
             assert peer.recv_multipart() == [b"", *record]
         assert peer.recv_multipart() == [b"", b"", b"\xff" * 8, b""]
+
+
+def test_decode_only_advertises_complete_committed_extension():
+    from types import SimpleNamespace
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.events import (
+        mockcfs_request,
+    )
+    from vllm.v1.kv_offload.tiering.l3 import sequence_samples
+
+    ids = list(range(6144))
+    req = SimpleNamespace(
+        kv_transfer_params={"do_remote_prefill": True},
+        all_token_ids=ids,
+        num_prompt_tokens=4096,
+        lora_request=None,
+        mm_features=[],
+    )
+    l3 = mockcfs_request(req, 64)
+    l3.samples = mockcfs_request(req, 64, generated=True).samples
+    assert l3.decode and l3.samples == sequence_samples(ids, 64)
+    l3.emitted = 4
+    l3.confirmed = {0: 4096, 1: 4096}
+    ctx = ReqContext("decode")
+    keys = [make_offload_key(bytes([idx]), g) for g in (0, 1) for idx in range(2)]
+    for i, key in enumerate(keys):
+        ctx.set_offload_key_position(key, (i % 2 + 5) * 1024)
+    strides = {0: 1024, 1: 1024}
+    assert not l3.stored(ctx, keys[:2], strides)
+    assert l3.stored(ctx, keys[2:3], strides) == l3.samples[4:5]
+    assert l3.stored(ctx, keys, strides) == l3.samples[5:]
+    assert not l3.stored(ctx, keys, strides)
+
+
+def test_scheduler_group_is_not_a_transport_kwarg(monkeypatch):
+    from vllm.config.kv_events import KVEventsConfig
+    from vllm.distributed.kv_events import EventPublisherFactory
+
+    def create(**kwargs):
+        return kwargs
+
+    monkeypatch.setitem(EventPublisherFactory._registry, "zmq", create)
+    cfg = KVEventsConfig(enable_kv_cache_events=True, routing_gpu_group=8)
+    result = EventPublisherFactory.create(cfg, 3)
+    assert result["data_parallel_rank"] == 3
+    assert "routing_gpu_group" not in result
+    assert cfg.routing_gpu_group == 8

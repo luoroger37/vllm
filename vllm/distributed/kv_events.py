@@ -603,6 +603,7 @@ class EventPublisherFactory:
 
         kind = config_dict.pop("publisher")
         config_dict.pop("enable_kv_cache_events")
+        config_dict.pop("routing_gpu_group")
         try:
             constructor = cls._registry[kind]
         except KeyError as exc:

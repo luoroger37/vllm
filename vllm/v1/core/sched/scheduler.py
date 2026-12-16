@@ -17,7 +17,7 @@ from vllm.distributed.ec_transfer.ec_connector.base import (
 )
 from vllm.distributed.ec_transfer.ec_connector.factory import ECConnectorFactory
 from vllm.distributed.ec_transfer.ec_connector.metrics import ECConnectorStats
-from vllm.distributed.kv_events import EventPublisherFactory, KVEventBatch
+from vllm.distributed.kv_events import AllBlocksCleared, EventPublisherFactory, KVEventBatch
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.v1 import (
     KVConnectorBase_V1,
@@ -2646,6 +2646,17 @@ class Scheduler(SchedulerInterface):
                 else:
                     events.extend(connector_events)
 
+        # A flat GPU prefix router needs the full-attention group only.
+        # Consuming the entire batch above still drains connector events.
+        if events and self.kv_events_config is not None:
+            group = self.kv_events_config.routing_gpu_group
+            if group is not None:
+                events = [
+                    e
+                    for e in events
+                    if isinstance(e, AllBlocksCleared)
+                    or (e.medium == "GPU" and e.group_idx == group)
+                ]
         # publish collected KV cache events
         if events:
             batch = KVEventBatch(ts=time.time(), events=events)

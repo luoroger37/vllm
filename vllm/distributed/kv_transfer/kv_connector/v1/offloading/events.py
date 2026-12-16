@@ -469,13 +469,13 @@ class OffloadingEventsTracker:
             )
 
 
-def mockcfs_request(req: Request, block_size: int):
+def mockcfs_request(req: Request, block_size: int, *, generated: bool = False):
     """Snapshot sequence identity while the scheduler owns the prompt."""
     from vllm.v1.kv_offload.tiering.l3 import SAMPLE, L3Request, sequence_samples
 
     params = req.kv_transfer_params or {}
-    if params.get("do_remote_prefill"):
-        # Mooncake supplies D's prompt. Only P publishes prefix hints.
+    if not generated and params.get("do_remote_prefill"):
+        # Defer hashing until a committed decode checkpoint is available.
         return L3Request([], 0, decode=True)
     hint = params.get("l3_hit_hint", 0)
     if (
@@ -499,7 +499,7 @@ def mockcfs_request(req: Request, block_size: int):
         for index in range(pos.offset // block_size, end):
             by_block.setdefault(index, []).append(int(identifier[:16], 16))
     samples = sequence_samples(
-        req.prompt_token_ids or (),
+        req.all_token_ids if generated else (req.prompt_token_ids or ()),
         block_size,
         req.lora_request.name if req.lora_request else None,
         by_block,
