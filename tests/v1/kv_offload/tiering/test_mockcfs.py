@@ -55,6 +55,45 @@ def test_decode_yields_to_inflight_io():
     assert MockCFSTierManager.should_cascade(tier, ctx)
 
 
+def test_short_l3_read_and_store_share_no_threshold(monkeypatch):
+    from vllm.v1.kv_offload.tiering.fs.manager import FsAsyncLookupManager
+    from vllm.v1.kv_offload.tiering.fs.mockcfs import MockCFSTierManager, MockLookup
+
+    tier = MockCFSTierManager.__new__(MockCFSTierManager)
+    tier.read_min_prompt_tokens = 2048
+    tier.store_min_prompt_tokens = 1024
+    lookup = MockLookup.__new__(MockLookup)
+    lookup._tier = tier
+    probes = []
+
+    def probe(self, key, context):
+        probes.append(key)
+        return None
+
+    monkeypatch.setattr(FsAsyncLookupManager, "lookup", probe)
+    key = make_offload_key(b"x", 0)
+    short = ReqContext("short", prompt_tokens=1500)
+    short.set_offload_key_position(key, 1024)
+    short.set_state(L3Request([123], 0))
+    assert lookup.lookup(key, short) is False
+    assert not probes
+    assert tier.should_cascade(short)
+    tier.store_min_prompt_tokens = 2048
+    assert not tier.should_cascade(short)
+
+    short.get_state(L3Request).hint = 1024
+    assert lookup.lookup(key, short) is True
+    assert not probes
+    short.get_state(L3Request).truncate(1024)
+    assert lookup.lookup(key, short) is False
+    assert not probes
+
+    at_threshold = ReqContext("long", prompt_tokens=2048)
+    assert lookup.lookup(key, at_threshold) is None
+    assert probes == [key]
+    assert tier.should_cascade(at_threshold)
+
+
 def test_failed_stage_never_acknowledges_store():
     from types import SimpleNamespace
     from unittest.mock import Mock

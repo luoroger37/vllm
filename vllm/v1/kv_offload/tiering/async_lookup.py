@@ -45,7 +45,6 @@ from enum import Enum, auto
 
 from vllm.logger import init_logger
 from vllm.v1.kv_offload.base import OffloadKey, ReqContext
-from vllm.v1.kv_offload.tiering.l3 import L3Request
 
 logger = init_logger(__name__)
 
@@ -160,16 +159,6 @@ class AsyncLookupManager(ABC):
             None  — result not yet available; retry next step.
 
         """
-        if self._tier_type == "mockcfs" and (l3 := req_context.get_state(L3Request)):
-            if l3.decode:
-                return False
-            end = l3.position(req_context, key)
-            if l3.failed_at is not None and end >= l3.failed_at:
-                return False
-            if end <= l3.hint:
-                l3.skipped += 1
-                return True
-
         if self._need_to_drain:
             self.drain_results()
             self._need_to_drain = False

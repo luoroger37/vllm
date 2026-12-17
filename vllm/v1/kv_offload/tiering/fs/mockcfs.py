@@ -32,6 +32,24 @@ logger = init_logger(__name__)
 
 
 class MockLookup(FsAsyncLookupManager):
+    def lookup(self, key: OffloadKey, req_context: ReqContext) -> bool | None:
+        if l3 := req_context.get_state(L3Request):
+            if l3.decode:
+                return False
+            end = l3.position(req_context, key)
+            if l3.failed_at is not None and end >= l3.failed_at:
+                return False
+            if end <= l3.hint:
+                l3.skipped += 1
+                return True
+
+        tier = self._tier
+        assert isinstance(tier, MockCFSTierManager)
+        length = req_context.prompt_tokens
+        if length is not None and length < tier.read_min_prompt_tokens:
+            return False
+        return super().lookup(key, req_context)
+
     def batch_lookup(
         self, keys: list[OffloadKey], req_context: ReqContext
     ) -> Iterable[bool]:
@@ -73,12 +91,21 @@ class MockCFSTierManager(FileSystemTierManager):
         replay_endpoint: str | None = None,
         batch_io: bool = False,
         replay_steps: int = 16384,
+        read_min_prompt_tokens: int = 0,
+        store_min_prompt_tokens: int = 0,
         **kwargs,
     ):
         if not 1 <= replay_steps <= 16384:
             raise ValueError("invalid MockCFS replay window")
         if index_block_size <= 0 or SAMPLE % index_block_size or min_tokens < 0:
             raise ValueError("invalid MockCFS block size or admission threshold")
+        if any(
+            type(limit) is not int or limit < 0
+            for limit in (read_min_prompt_tokens, store_min_prompt_tokens)
+        ):
+            raise ValueError(
+                "MockCFS read and store minimums must be non-negative integers"
+            )
         config = offloading_spec.config
         self.strides = {
             group.group_id: group.tokens_per_block * offloading_spec.blocks_per_chunk
@@ -91,6 +118,8 @@ class MockCFSTierManager(FileSystemTierManager):
             model_id=model_id, layout_key=layout_key, storage_domain=storage_domain
         )
         self.min_tokens = min_tokens
+        self.read_min_prompt_tokens = read_min_prompt_tokens
+        self.store_min_prompt_tokens = store_min_prompt_tokens
         self.root = Path(root_dir)
         self.batch_io = batch_io
         self.http = (
@@ -221,7 +250,10 @@ class MockCFSTierManager(FileSystemTierManager):
         # create_store_job pins any primary pages.
         l3 = req_context.get_state(L3Request)
         if not l3 or not l3.decode:
-            return True
+            return not self.store_min_prompt_tokens or (
+                req_context.prompt_tokens is not None
+                and req_context.prompt_tokens >= self.store_min_prompt_tokens
+            )
         # Never preempt a promotion. Allow bounded same-DP decode writes
         # to overlap so that consecutive checkpoints do not drop each other.
         return len(self.jobs) < 32 and all(
