@@ -31,6 +31,7 @@ import torch
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.logger import init_logger
+from vllm.v1.core.swa_host import replay_window
 from vllm.v1.kv_cache_interface import KVCacheConfig, get_kv_cache_spec_sliding_window
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.buffer_utils import UvaBufferPool
@@ -162,9 +163,9 @@ class DSparkSpeculator(DFlashSpeculator):
     def _context_rows(self, input_batch: InputBatch) -> torch.Tensor | None:
         """Target rows whose draft context KV can still be read, or None for all.
 
-        With a sliding-window drafter, a request's context beyond its last
-        ``context_window`` scheduled tokens is never attended (and under the
-        target's decoder-side replay was never computed), so it is skipped.
+        A local SWA snapshot also retains the window at the last complete
+        MLA boundary. The draft layers share those physical pages with
+        the target and must populate exactly the same extended tail.
         """
         window = self.context_window
         if window is None or input_batch.num_reqs == 0:
@@ -173,7 +174,7 @@ class DSparkSpeculator(DFlashSpeculator):
         lens = np.diff(query_start_loc)
         if lens.max() <= window:
             return None
-        keep = np.minimum(lens, window)
+        keep = np.minimum(lens, replay_window(window, input_batch))
         # Kept row r of request i is window_start[i] + (r - kept_start[i]).
         window_start = query_start_loc[1:] - keep
         kept_start = np.cumsum(keep) - keep

@@ -9,6 +9,7 @@ from dataclasses import replace
 from functools import partial, reduce
 from typing import Any
 
+from vllm import envs
 from vllm.config import SpeculativeConfig, VllmConfig
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv, round_up
@@ -16,6 +17,7 @@ from vllm.utils.mem_utils import format_gib
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.core.kv_cache_config_builder import KVCacheConfigBuilder
 from vllm.v1.core.kv_cache_utils import _kv_cache_device_name
+from vllm.v1.core.swa_host import ALIGN as SWA_HOST_ALIGN
 from vllm.v1.hisparse.layout import (
     get_hisparse_host_pool_bytes,
     get_hisparse_kv_cache_config,
@@ -1649,6 +1651,10 @@ def get_global_kv_cache_groups(
     # When speculating with more than 1 speculative module (e.g. multi-layered MTP)
     # tag every SlidingWindowSpec with how many extra tokens to retain in the window.
     extra_retained_tokens = max(0, vllm_config.num_prefill_lookahead_tokens - 1)
+    if envs.VLLM_SWA_HOST_SLOTS:
+        # The normal live suffix is W-1. A snapshot can need W+63
+        # rows across a chunk boundary, including the oldest full page.
+        extra_retained_tokens = max(extra_retained_tokens, SWA_HOST_ALIGN)
     for layer_name, layer_spec in merged_kv_cache_specs.items():
         if isinstance(layer_spec, SlidingWindowSpec):
             merged_kv_cache_specs[layer_name] = replace(

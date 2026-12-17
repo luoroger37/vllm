@@ -98,6 +98,75 @@ class PendingPromotion:
     chunk_ids: list[int] = field(default_factory=list)
 
 
+class InflightReadBudget:
+    """One DP scheduler owns this ledger under the tier manager lock.
+
+    Charge only physical promotions. A completed promotion remains charged
+    until the GPU transfer completes or the request discards the staged data.
+    Request IDs outlive the scheduler's request state on cancellation.
+    """
+
+    def __init__(self, limit: int, page_bytes: int, wait_ms: int):
+        if type(limit) is not int or limit < page_bytes:
+            raise ValueError("max_inflight_l3_read_bytes must fit one physical page")
+        if type(wait_ms) is not int or wait_ms < 0:
+            raise ValueError("l3_read_wait_ms must be a non-negative integer")
+        self.limit = limit
+        self.page_bytes = page_bytes
+        self.wait_s = wait_ms / 1000
+        self.inflight_bytes = 0
+        self.waiting: dict[str, float] = {}
+        self.staged: dict[str, int] = {}
+        self.dma: dict[str, int] = {}
+
+    def blocked(self, req_id: str) -> LookupResult | None:
+        if self.inflight_bytes + self.page_bytes <= self.limit:
+            return None
+        # Never wait for our own staged bytes to be copied. Returning MISS
+        # keeps the confirmed prefix and lets the GPU compute the suffix.
+        if self.staged.get(req_id, 0) + self.page_bytes > self.limit:
+            return LookupResult.MISS
+        now = time.monotonic()
+        deadline = self.waiting.setdefault(req_id, now + self.wait_s)
+        return LookupResult.RETRY if now < deadline else LookupResult.MISS
+
+    def reserve(self) -> None:
+        self.inflight_bytes += self.page_bytes
+        assert self.inflight_bytes <= self.limit
+
+    def promoted(self, ctx: ReqContext, total: int, success: int) -> None:
+        if ctx.request_finished:
+            success = 0
+        if success:
+            self.staged[ctx.req_id] = (
+                self.staged.get(ctx.req_id, 0) + success * self.page_bytes
+            )
+        self.inflight_bytes -= (total - success) * self.page_bytes
+
+    def prepare_load(self, req_id: str) -> None:
+        # The connector issues one load per request. Hold any successful
+        # overfetch conservatively through the same worker completion.
+        self.waiting.pop(req_id, None)
+        if size := self.staged.pop(req_id, None):
+            assert req_id not in self.dma
+            self.dma[req_id] = size
+
+    def complete_load(self, req_id: str) -> None:
+        self.inflight_bytes -= self.dma.pop(req_id, 0)
+
+    def discard(self, req_id: str) -> None:
+        self.waiting.pop(req_id, None)
+        self.inflight_bytes -= self.staged.pop(req_id, 0)
+
+    def reset(self) -> None:
+        # Secondary jobs are drained and new promotions remain fenced
+        # until on_reset_flushed acknowledges the old worker transfers.
+        self.waiting.clear()
+        self.staged.clear()
+        self.dma.clear()
+        self.inflight_bytes = 0
+
+
 @dataclass(slots=True)
 class RequestState:
     req_context: ReqContext
@@ -284,6 +353,8 @@ class TieringOffloadingManager(OffloadingManager):
         secondary_tiers: list[SecondaryTierManager] | None = None,
         tier_poll_interval_s: float = DEFAULT_TIER_POLL_INTERVAL_S,
         event_driven_eic_loads: bool = False,
+        max_inflight_l3_read_bytes: int = 0,
+        l3_read_wait_ms: int = 200,
     ):
         """Initialize the TieringOffloadingManager.
 
@@ -297,6 +368,9 @@ class TieringOffloadingManager(OffloadingManager):
                 engine step as before.
             event_driven_eic_loads: Advance already-requested EIC prefixes
                 between steps for a single EIC secondary tier.
+            max_inflight_l3_read_bytes: Per-rank promotion and restore limit.
+                Zero disables admission control.
+            l3_read_wait_ms: Maximum wait for capacity before prefix truncation.
 
         """
         # Guards this manager and every tier it composes, the primary tier
@@ -332,6 +406,13 @@ class TieringOffloadingManager(OffloadingManager):
         self._promotions_held = False
         primary_view = self.primary_tier.get_kv_memoryview()
         assert primary_view.strides is not None
+        self.read_budget = (
+            InflightReadBudget(
+                max_inflight_l3_read_bytes, primary_view.strides[0], l3_read_wait_ms
+            )
+            if max_inflight_l3_read_bytes
+            else None
+        )
         self._metrics = TieringMetricsTracker(
             tier_types=[tier.tier_type for tier in self.secondary_tiers],
             num_primary_chunks=self.primary_tier._num_chunks,
@@ -578,6 +659,10 @@ class TieringOffloadingManager(OffloadingManager):
             successful_keys = ()
             failed_keys = transfer_job.keys
 
+        if self.read_budget is not None:
+            self.read_budget.promoted(
+                transfer_job.req_context, len(transfer_job.keys), len(successful_keys)
+            )
         load_sources = self._request_load_sources.get(transfer_job.req_context.req_id)
         if load_sources is not None:
             source = self.secondary_tiers[job_metadata.tier_idx].cache_hit_source
@@ -801,6 +886,10 @@ class TieringOffloadingManager(OffloadingManager):
                     result,
                     lookup_duration,
                 )
+                if self.read_budget is not None:
+                    blocked = self.read_budget.blocked(req_context.req_id)
+                    if blocked is not None:
+                        return blocked
                 promoted = self._initiate_promotion(i, key, req_context)
                 return LookupResult.MISS if not promoted else LookupResult.HIT_PENDING
             if result is LookupResult.RETRY:
@@ -928,6 +1017,8 @@ class TieringOffloadingManager(OffloadingManager):
         self._record_promotion_sources(
             tier_idx, req_context, primary_write_result.keys_to_store
         )
+        if self.read_budget is not None:
+            self.read_budget.reserve()
         # Defer submit_load to on_schedule_end(). Group by (tier, request) so
         # each request's chunks are submitted as one batched job per tier.
         tier_pending = self._pending_load_submissions.setdefault(tier_idx, {})
@@ -988,7 +1079,10 @@ class TieringOffloadingManager(OffloadingManager):
             LoadStoreSpec for reading from primary tier.
 
         """
-        return self.primary_tier.prepare_load(keys, req_context)
+        spec = self.primary_tier.prepare_load(keys, req_context)
+        if self.read_budget is not None:
+            self.read_budget.prepare_load(req_context.req_id)
+        return spec
 
     @override
     def touch(self, keys: Collection[OffloadKey], req_context: ReqContext):
@@ -1016,6 +1110,8 @@ class TieringOffloadingManager(OffloadingManager):
 
         """
         self.primary_tier.complete_load(keys, req_context)
+        if self.read_budget is not None:
+            self.read_budget.complete_load(req_context.req_id)
 
     @override
     def prepare_store(
@@ -1261,6 +1357,8 @@ class TieringOffloadingManager(OffloadingManager):
         self.primary_tier.on_request_finished(req_context)
         state = self._req_state[req_context.req_id]
         req_context.request_finished = True
+        if self.read_budget is not None:
+            self.read_budget.discard(req_context.req_id)
         state.is_finished = True
         self._maybe_finalize_request(req_context.req_id, exclude_tier_idx)
 
@@ -1320,6 +1418,8 @@ class TieringOffloadingManager(OffloadingManager):
             tier.on_schedule_end(context)
 
         for req_id in context.new_req_ids:
+            if self.read_budget is not None:
+                self.read_budget.discard(req_id)
             self.clear_demand_prefix(req_id)
             state = self._req_state.get(req_id)
             if state is None:
@@ -1388,6 +1488,8 @@ class TieringOffloadingManager(OffloadingManager):
         # Deferred promotion submissions reserve primary slots that the
         # reset below invalidates; their submit_load() has not yet been
         # called so no tier I/O is touching that memory.
+        if self.read_budget is not None:
+            self.read_budget.reset()
         self._pending_load_submissions.clear()
         self._demand_prefixes.clear()
         self._tier_poll_wakeup.clear()

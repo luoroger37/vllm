@@ -379,6 +379,7 @@ def _v41_config() -> KVCacheConfig:
         dtype=torch.bfloat16,
         sliding_window=128,
         bounded_replay=True,
+        extra_retained_tokens=64,
     )
     mla = FullAttentionSpec(
         block_size=64, num_kv_heads=1, head_size=64, dtype=torch.bfloat16
@@ -392,10 +393,13 @@ def _v41_config() -> KVCacheConfig:
 
 
 def _host_scheduler(
-    monkeypatch, slots: int, connector: MockKVConfig | None = None
+    monkeypatch, slots: int, connector: MockKVConfig | None = None, *, chunk: int = 0
 ) -> Scheduler:
     base = create_scheduler(
-        block_size=64, enable_prefix_caching=True, use_kv_connector=connector
+        block_size=64,
+        enable_prefix_caching=True,
+        use_kv_connector=connector,
+        long_prefill_token_threshold=chunk,
     )
     config = base.vllm_config
     monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
@@ -455,12 +459,56 @@ def test_swa_host_lru_reset(monkeypatch):
     assert not pool.slots
 
 
-def test_swa_host_no_partial_snapshots(monkeypatch):
+@pytest.mark.parametrize("remainder", range(1, 64))
+def test_swa_host_unaligned_snapshot(monkeypatch, remainder):
     scheduler = _host_scheduler(monkeypatch, 2)
-    (r,) = create_requests(1, num_tokens=543, block_size=32, max_tokens=1)
+    (r,) = create_requests(1, num_tokens=512 + remainder, block_size=32, max_tokens=1)
     _prefill(scheduler, r)
-    assert scheduler.swa_host is not None
-    assert not scheduler.swa_host.slots
+    (again,) = create_requests(1, num_tokens=641, block_size=32, req_ids=["again"])
+    scheduler.add_request(again)
+    out = scheduler.schedule()
+    (row,) = out.scheduled_new_reqs
+    assert (row.num_computed_tokens, row.replay_start) == (512, 0)
+    assert out.num_scheduled_tokens == {"again": 129}
+    (load,) = out.swa_host_plan.loads
+    assert load.end == 512
+    assert load.blocks == [list(group[12:16]) for group in row.block_ids[:8]]
+
+
+@pytest.mark.parametrize("chunk", [256, 287, 319])
+def test_swa_host_only_complete_prompt(monkeypatch, chunk):
+    scheduler = _host_scheduler(monkeypatch, 2, chunk=chunk)
+    (r,) = create_requests(1, num_tokens=639, block_size=32, max_tokens=1)
+    scheduler.add_request(r)
+    while r.num_computed_tokens < r.num_prompt_tokens:
+        out = scheduler.schedule()
+        assert out.num_scheduled_tokens
+        saves = out.swa_host_plan.saves
+        if r.num_computed_tokens < 639:
+            assert not saves
+        else:
+            (save,) = saves.values()
+            assert save.end == 576
+            groups = scheduler.kv_cache_manager.get_blocks(r.request_id).blocks[:8]
+            assert save.blocks == [[b.block_id for b in g[14:18]] for g in groups]
+        scheduler.update_from_output(out, _step_output(out, [r]))
+
+
+def test_swa_host_unaligned_mixed_replay_and_cold(monkeypatch):
+    scheduler = _host_scheduler(monkeypatch, 1)
+    for r in create_requests(2, num_tokens=545, block_size=32, max_tokens=1):
+        _prefill(scheduler, r)
+    for r in create_requests(
+        3, num_tokens=689, block_size=32, req_ids=["miss", "fast", "cold"]
+    ):
+        scheduler.add_request(r)
+    out = scheduler.schedule()
+    assert {
+        r.req_id: (r.num_computed_tokens, r.replay_start)
+        for r in out.scheduled_new_reqs
+    } == {"miss": (384, 384), "fast": (512, 0), "cold": (0, 0)}
+    assert [c.req_id for c in out.swa_host_plan.loads] == ["fast"]
+    assert [c.end for c in out.swa_host_plan.saves.values()] == [640]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA page copies")

@@ -340,6 +340,20 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
         if not isinstance(self.secondary_tier_configs, list):
             raise ValueError("secondary_tiers must be a list of tier configurations")
 
+        limit = self.extra_config.get("max_inflight_l3_read_bytes", 0)
+        if type(limit) is not int or limit < 0:
+            raise ValueError(
+                "max_inflight_l3_read_bytes must be a non-negative integer"
+            )
+        if limit and (
+            len(self.secondary_tier_configs) != 1
+            or self.secondary_tier_configs[0].get("type") != "mockcfs"
+        ):
+            raise ValueError(
+                "max_inflight_l3_read_bytes requires a single MockCFS tier"
+            )
+        self.max_inflight_l3_read_bytes = limit
+
         # Pause between tier-poll rounds for tiers that need servicing
         # between engine steps. Zero or negative disables the thread, which
         # restores per-step servicing.
@@ -448,6 +462,8 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                 tiering_manager = TieringOffloadingManager(
                     primary_tier=primary_tier,
                     secondary_tiers=secondary_tiers,
+                    max_inflight_l3_read_bytes=self.max_inflight_l3_read_bytes,
+                    l3_read_wait_ms=self.extra_config.get("l3_read_wait_ms", 200),
                     tier_poll_interval_s=self.tier_poll_interval_s,
                     event_driven_eic_loads=self.extra_config.get(
                         "event_driven_eic_loads", False

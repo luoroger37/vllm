@@ -709,3 +709,35 @@ def test_host_window_and_bounded_replay_same_prefill_batch(state):
     assert torch.equal(build.batch.positions, b.positions[rows])
     assert build.replay_start.tolist() == [0, 416]
     assert state.builds[-1].replay_start.tolist() == [0, 384]
+
+
+@pytest.mark.parametrize("r", [1, 17, 31, 32, 33, 63])
+def test_host_window_widens_only_trimmed_rows(state, monkeypatch, r):
+    """One restored suffix, one 128-token replay and one cold unaligned prompt."""
+    monkeypatch.setenv("VLLM_SWA_HOST_SLOTS", "32")
+    state._replay_start_np[1] = 384
+    q = [r, 128 + r, 384 + r]
+    b = _input_batch(q, [512 + r, 512 + r, 384 + r], [True] * 3)
+    replay, build = _prepare(state, b, CUDAGraphMode.NONE)
+    assert replay is not None
+    expected = _slot_mappings(sum(q))
+    expected[1, r : r + 128] = -1
+    assert torch.equal(state.builds[0].slot_mappings, expected)
+    rows = [*range(128 + 2 * r), *range(sum(q) - 128 - r, sum(q))]
+    assert build.batch.query_start_loc.tolist() == [0, r, 128 + 2 * r, 256 + 3 * r]
+    assert torch.equal(build.slot_mappings, expected[:, rows])
+    assert torch.equal(build.batch.positions, b.positions[rows])
+    assert build.replay_start.tolist() == [0, 384, 256]
+
+    # SWA groups 0..2 also contain the draft layers. Their rows must
+    # cover the same snapshot as the target, including the oldest r.
+    from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
+
+    draft = SimpleNamespace(
+        context_window=128,
+        _context_row_pool=SimpleNamespace(copy_to_uva=torch.as_tensor),
+    )
+    assert DSparkSpeculator._context_rows(draft, b).tolist() == rows
+    monkeypatch.setenv("VLLM_SWA_HOST_SLOTS", "0")
+    legacy = [*range(r), *range(2 * r, 128 + 2 * r), *range(sum(q) - 128, sum(q))]
+    assert DSparkSpeculator._context_rows(draft, b).tolist() == legacy

@@ -25,6 +25,7 @@ from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadataBuilder
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.core.sched.output import NewRequestData
+from vllm.v1.core.swa_host import replay_window
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.dp_utils import should_skip_dp_coordination
 from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
@@ -138,7 +139,10 @@ def _gather_replay_batch_kernel(
     # A trimmed request holds no replay-layer window KV below its kept rows.
     kv_start = tl.load(replay_start_ptr + req)
     if kept_end - kept_begin < end - begin:
-        kv_start = tl.maximum(kv_start, tl.load(seq_lens_ptr + req) - window)
+        # Keep the expanded local tail visible to every replay layer.
+        # A PCP slice may hold fewer rows than the global replay window.
+        span = tl.maximum(window, kept_end - kept_begin)
+        kv_start = tl.maximum(kv_start, tl.load(seq_lens_ptr + req) - span)
     tl.store(kept_kv_start_ptr + req, kv_start)
 
     first_row = end - (kept_end - kept_begin)
@@ -578,9 +582,11 @@ class DeepseekV41ModelState(DefaultModelState):
                 force_replay_batch or num_padded < input_batch.num_tokens_after_padding
             )
         else:
-            kept_lens = np.where(
-                keeps_rows, query_lens, np.minimum(query_lens, layers.window)
-            )
+            # Cover [floor64(end) - W, end) on every prefill chunk.
+            # The next chunk may contribute fewer than W rows. The copy
+            # uses only the four complete pages ending at floor64(end).
+            span = replay_window(layers.window, input_batch)
+            kept_lens = np.where(keeps_rows, query_lens, np.minimum(query_lens, span))
             # Idle DP batches have stale request slots and no context; keep one row.
             is_dummy = not input_batch.is_prefilling_np[:num_reqs].any() and bool(
                 (seq_lens == query_lens).all()

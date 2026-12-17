@@ -555,6 +555,22 @@ workers only. They do not change the router protocol.
   is fenced. Cancelled writes cannot publish new secondary-tier checkpoints.
   Extra launches and fences may cost more than the contention saved.
 
+## Per-rank MockCFS read limit
+
+With a single MockCFS secondary tier, set `max_inflight_l3_read_bytes`
+in the OffloadingConnector's `kv_connector_extra_config` to cap outstanding
+promotion bytes per DP rank. Zero (the default) disables the cap. A positive
+limit must fit at least one physical chunk. Each allocated chunk is charged
+at the primary row stride until worker completion, even for asynchronous
+loads. A failed read returns the failed portion. Cancellation waits for
+outstanding I/O. CPU-only hits and local prefix hits cost no L3 bytes.
+
+The scheduler retries without blocking other requests for up to
+`l3_read_wait_ms` (default 200 ms). On expiry or a prefix larger than
+the limit, it uses the available prefix and computes the rest.
+`sync_load_budget_bytes` independently selects synchronous versus
+asynchronous H2D within a step. Router hints do not bypass the limit.
+
 ## Optional DSv4.1 host windows
 
 On a DSv4.1 prefill worker with prefix caching, the V2 model runner and
@@ -564,7 +580,10 @@ Use TP, PP and context parallel sizes of one. Leave it off on Decode.
 The feature requires eight 32-token sliding groups with a 128-token window
 and one cacheable 64-token full-attention group.
 
-Only completed prefill boundaries aligned to 64 tokens are recorded. A
+At the final prefill step, the snapshot ends at the last complete
+64-token boundary. Each prefill chunk keeps up to 63 extra rows in
+both the decoder and DSpark draft layers. Two additional SWA pages
+per group protect these rows between chunks. A
 matching local window can supply four pages per sliding group before a
 suffix runs. The cache neither changes prefix length nor advertises a hit.
 A missing or evicted window, a full hit that still needs logits, or a

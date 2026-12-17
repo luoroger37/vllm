@@ -6,9 +6,14 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+import numpy as np
+
+from vllm import envs
+
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheManager
     from vllm.v1.request import Request
+    from vllm.v1.worker.gpu.input_batch import InputBatch
 
 # Window copies are scheduled only for complete DSv4.1 MLA boundaries.
 GROUPS = 8
@@ -16,6 +21,15 @@ PAGE = 32
 WINDOW = 128
 ALIGN = 64
 Key = tuple[int, bytes]
+
+
+def replay_window(window: int, batch: "InputBatch") -> int | np.ndarray:
+    """Include the rows preceding the last full MLA boundary for both models."""
+    if not envs.VLLM_SWA_HOST_SLOTS:
+        return window
+    n = batch.num_reqs
+    ends = batch.seq_lens_cpu_upper_bound[:n].numpy()
+    return window + np.where(batch.is_prefilling_np[:n], ends % ALIGN, 0)
 
 
 @dataclass(slots=True)
@@ -79,10 +93,11 @@ class SwaHostIndex:
         count: int,
     ) -> None:
         end = request.num_computed_tokens + count
-        # The decoder may compute only the final window. Rounding the end
-        # down would include stale rows. Never snapshot speculative tokens.
-        if end > request.num_prompt_tokens or request.skip_reading_prefix_cache:
+        # Each chunk keeps the decoder rows from its last MLA boundary
+        # minus WINDOW. Publish only once the *whole* prompt has run.
+        if end != request.num_prompt_tokens or request.skip_reading_prefix_cache:
             return
+        end -= end % ALIGN
         key = self.key(request, end)
         if key is None or key in self.slots:
             return
