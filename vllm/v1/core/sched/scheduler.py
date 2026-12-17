@@ -1312,6 +1312,13 @@ class Scheduler(SchedulerInterface):
                     new_computed_blocks = self.kv_cache_manager.empty_kv_cache_blocks
                     num_new_local_computed_tokens = 0
                     num_computed_tokens = request.num_computed_tokens
+                    if request.swa_restore_end:
+                        assert self.swa_host is not None
+                        host_slot = self.swa_host.lookup(
+                            request, request.swa_restore_end
+                        )
+                        if host_slot is not None:
+                            num_computed_tokens = request.swa_restore_end
 
                     if self._ec_transfer_pending(request, num_computed_tokens):
                         skip_request(request_queue)
@@ -1477,6 +1484,9 @@ class Scheduler(SchedulerInterface):
                 # Replayed tokens are already counted in the adopted hit; a
                 # chunk that ends inside the replayed range needs no new slots.
                 num_tokens_past_hit = max(num_new_tokens - num_replay_tokens, 0)
+                replay_computed = request.num_computed_tokens
+                if host_slot is not None and request.swa_restore_end:
+                    request.num_computed_tokens = num_computed_tokens
                 new_blocks = self.kv_cache_manager.allocate_slots(
                     request,
                     num_tokens_past_hit,
@@ -1497,6 +1507,7 @@ class Scheduler(SchedulerInterface):
                 )
 
                 if new_blocks is None:
+                    request.num_computed_tokens = replay_computed
                     # The request cannot be scheduled.
 
                     # NOTE: we need to untouch the request from the encode cache
@@ -1505,6 +1516,10 @@ class Scheduler(SchedulerInterface):
                         self.encoder_cache_manager.free(request)
                     break
 
+                if request.swa_restore_end:
+                    if host_slot is not None:
+                        request.replay_start = 0
+                    request.swa_restore_end = 0
                 if host_slot is not None:
                     # Reserve only after admission, before any writes for this step.
                     assert self.swa_host is not None and swa_plan is not None
@@ -3611,6 +3626,12 @@ class Scheduler(SchedulerInterface):
             and self._load_restores_replay_window(request),
         )
         if num_replay_tokens > 0:
+            if (
+                self.swa_host is not None
+                and num_replay_tokens < request.num_computed_tokens
+                and not request.skip_reading_prefix_cache
+            ):
+                request.swa_restore_end = request.num_computed_tokens
             request.num_computed_tokens -= num_replay_tokens
         elif request.num_computed_tokens == request.num_tokens:
             request.num_computed_tokens = request.num_tokens - 1

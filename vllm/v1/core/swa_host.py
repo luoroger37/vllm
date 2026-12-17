@@ -8,8 +8,6 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from vllm import envs
-
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheManager
     from vllm.v1.request import Request
@@ -24,12 +22,14 @@ Key = tuple[int, bytes]
 
 
 def replay_window(window: int, batch: "InputBatch") -> int | np.ndarray:
-    """Include the rows preceding the last full MLA boundary for both models."""
-    if not envs.VLLM_SWA_HOST_SLOTS:
+    """Keep rows for the final full MLA boundary in each prompt."""
+    prompts = batch.swa_snapshot_prompt_lens
+    if prompts is None:
         return window
-    n = batch.num_reqs
-    ends = batch.seq_lens_cpu_upper_bound[:n].numpy()
-    return window + np.where(batch.is_prefilling_np[:n], ends % ALIGN, 0)
+    ends = batch.seq_lens_cpu_upper_bound[: batch.num_reqs].numpy()
+    anchors = prompts - prompts % ALIGN
+    saves_tail = batch.is_prefilling_np[: batch.num_reqs] & (ends <= prompts)
+    return window + np.where(saves_tail, np.maximum(ends - anchors, 0), 0)
 
 
 @dataclass(slots=True)
@@ -93,8 +93,7 @@ class SwaHostIndex:
         count: int,
     ) -> None:
         end = request.num_computed_tokens + count
-        # Each chunk keeps the decoder rows from its last MLA boundary
-        # minus WINDOW. Publish only once the *whole* prompt has run.
+        # Save the window at the final aligned boundary after the prompt runs.
         if end != request.num_prompt_tokens or request.skip_reading_prefix_cache:
             return
         end -= end % ALIGN

@@ -459,6 +459,36 @@ def test_swa_host_lru_reset(monkeypatch):
     assert not pool.slots
 
 
+@pytest.mark.parametrize("remainder", range(64))
+def test_swa_snapshot_window_targets_final_prompt_boundary(remainder):
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from vllm.v1.core.swa_host import replay_window
+
+    boundary = 8192
+    prompt = boundary + remainder
+    split = remainder // 2
+    batch = SimpleNamespace(
+        num_reqs=5,
+        swa_snapshot_prompt_lens=np.full(5, prompt),
+        seq_lens_cpu_upper_bound=torch.tensor(
+            [4097, boundary + split, prompt, prompt + 1, prompt + 16]
+        ),
+        is_prefilling_np=np.array([True, True, True, False, True]),
+    )
+    assert replay_window(128, batch).tolist() == [
+        128,
+        128 + split,
+        128 + remainder,
+        128,
+        128,
+    ]
+    batch.swa_snapshot_prompt_lens = None
+    assert replay_window(128, batch) == 128
+
+
 @pytest.mark.parametrize("remainder", range(1, 64))
 def test_swa_host_unaligned_snapshot(monkeypatch, remainder):
     scheduler = _host_scheduler(monkeypatch, 2)
@@ -570,6 +600,50 @@ def test_host_window_on_synchronous_mla_load(monkeypatch, has_window):
     assert row.replay_start == (0 if has_window else 384)
     assert out.swa_host_plan is not None
     assert [x.end for x in out.swa_host_plan.loads] == ([512] if has_window else [])
+
+
+@pytest.mark.parametrize("slot", ["absent", "present", "evicted_before_admission"])
+def test_host_window_after_asynchronous_mla_load(monkeypatch, slot):
+    scheduler = _host_scheduler(
+        monkeypatch, 1, MockKVConfig(matched_tokens=512, is_async=True)
+    )
+    scheduler.connector.get_loaded_kv_cache_group_ids = lambda request: (8,)
+    (req,) = create_requests(1, num_tokens=576, block_size=32)
+    host = scheduler.swa_host
+    assert host is not None
+    if slot != "absent":
+        key = host.key(req, 512)
+        assert key is not None
+        host.slots[key] = 0
+    scheduler.add_request(req)
+    out = scheduler.schedule()
+    assert req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert not out.swa_host_plan.loads
+    scheduler.update_from_output(
+        out, create_model_runner_output([], finished_recving={req.request_id})
+    )
+    if slot == "evicted_before_admission":
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                scheduler.kv_cache_manager, "allocate_slots", lambda *a, **kw: None
+            )
+            out = scheduler.schedule()
+            assert not out.num_scheduled_tokens
+            assert req.num_computed_tokens == 384
+        host.slots.clear()
+
+    out = scheduler.schedule()
+    new = _new_req_data(out, req)
+    if slot == "present":
+        assert new.num_computed_tokens == 512
+        assert new.replay_start == 0
+        (copy,) = out.swa_host_plan.loads
+        assert copy.end == 512
+        assert copy.blocks == [list(group[12:16]) for group in new.block_ids[:8]]
+    else:
+        assert new.num_computed_tokens == new.replay_start == 384
+        assert not out.swa_host_plan.loads
+    assert req.swa_restore_end == 0
 
 
 def test_host_window_refuses_full_hit(monkeypatch):

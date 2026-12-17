@@ -1648,6 +1648,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             has_structured_output_reqs=scheduler_output.has_structured_output_requests,
             prompt_lens=prompt_lens,
             fast_prefill=fast_prefill,
+            swa_snapshot_prompt_lens=(
+                self.req_states.prompt_len.np[idx_mapping_np]
+                if self.swa_host is not None and batch_req_state.has_prefill
+                else None
+            ),
             max_query_len=(
                 int(num_scheduled_tokens_upper_bound.max())
                 if adaptive_verification is not None

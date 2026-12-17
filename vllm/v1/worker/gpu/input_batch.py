@@ -119,6 +119,9 @@ class InputBatch:
     # (cudagraph capture) batches, which run the KV-sharing layers in full.
     fast_prefill: "FastPrefillBatchMetadata | None" = None
 
+    # Original prompt ends for the local DSv4.1 SWA window snapshots.
+    swa_snapshot_prompt_lens: np.ndarray | None = None
+
     # Set only on a PCP rank-local batch.
     pcp: "PCPBatchMetadata | None" = None
 
