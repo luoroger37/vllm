@@ -2171,3 +2171,36 @@ def test_read_budget_can_admit_a_prefix_larger_than_the_limit():
     m.prepare_load([x, y], req)
     m.complete_load([x, y], req)
     assert m.read_budget.inflight_bytes == 0
+
+
+def test_read_budget_holds_failed_page_until_late_dma_releases_it(monkeypatch):
+    m, tier = _read_rank()
+    x, y, z = to_keys(range(3))
+    ready = threading.Event()
+
+    def partial(job):
+        tier.completed_jobs.append(
+            JobResult(job.job_id, False, successful_keys=(x,), deferred_release=ready)
+        )
+
+    monkeypatch.setattr(tier, "submit_load", partial)
+    a, b = ReqContext("a"), ReqContext("b")
+    for context in (a, b):
+        m.on_new_request(context)
+    assert m.lookup(x, a) is LookupResult.HIT_PENDING
+    assert m.lookup(y, a) is LookupResult.HIT_PENDING
+    _step_reads(m)
+    _step_reads(m)
+    assert m.lookup(x, a) is LookupResult.HIT
+    assert m.lookup(z, b) is LookupResult.WAIT_BUDGET
+    assert m.read_budget.inflight_bytes == 32
+    m.prepare_load([x], a)
+    m.complete_load([x], a)
+    assert m.read_budget.inflight_bytes == 16
+    m.on_request_finished(a)
+    assert m.read_budget.inflight_bytes == 16
+    ready.set()
+    # The last lookup already polled this step.
+    _step_reads(m)
+    _step_reads(m)
+    assert m.read_budget.inflight_bytes == 0

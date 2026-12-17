@@ -139,9 +139,16 @@ class InflightReadBudget:
             and time.monotonic() < deadline
         )
 
-    def reserve(self) -> None:
-        self.inflight_bytes += self.page_bytes
+    def available_pages(self) -> int:
+        return (self.limit - self.inflight_bytes) // self.page_bytes
+
+    def reserve(self, pages: int = 1) -> None:
+        self.inflight_bytes += pages * self.page_bytes
         assert self.inflight_bytes <= self.limit
+
+    def release(self, pages: int) -> None:
+        self.inflight_bytes -= pages * self.page_bytes
+        assert self.inflight_bytes >= 0
 
     def promoted(self, ctx: ReqContext, total: int, success: int) -> None:
         if ctx.request_finished:
@@ -150,7 +157,7 @@ class InflightReadBudget:
             self.staged[ctx.req_id] = (
                 self.staged.get(ctx.req_id, 0) + success * self.page_bytes
             )
-        self.inflight_bytes -= (total - success) * self.page_bytes
+        self.release(total - success)
 
     def prepare_load(self, req_id: str) -> None:
         # The connector issues one load per request. Hold any successful
@@ -669,8 +676,11 @@ class TieringOffloadingManager(OffloadingManager):
             failed_keys = transfer_job.keys
 
         if self.read_budget is not None:
+            deferred = len(failed_keys) if completed_job.deferred_release else 0
             self.read_budget.promoted(
-                transfer_job.req_context, len(transfer_job.keys), len(successful_keys)
+                transfer_job.req_context,
+                len(transfer_job.keys) - deferred,
+                len(successful_keys),
             )
         load_sources = self._request_load_sources.get(transfer_job.req_context.req_id)
         if load_sources is not None:
@@ -768,6 +778,8 @@ class TieringOffloadingManager(OffloadingManager):
         for job_id in released:
             deferred = self._deferred_releases.pop(job_id)
             self.primary_tier.release_deferred_write(deferred.chunk_ids)
+            if self.read_budget is not None:
+                self.read_budget.release(len(deferred.chunk_ids))
             self._metrics.on_deferred_release_done(
                 tier_idx, len(deferred.chunk_ids), now - deferred.deferred_at
             )
@@ -947,6 +959,8 @@ class TieringOffloadingManager(OffloadingManager):
         for req_id, (context, keys) in tuple(self._demand_prefixes.items()):
             if not tier.has_read_capacity():
                 break
+            budget = self.read_budget
+            remaining = budget.available_pages() if budget is not None else len(keys)
             needs_promotion = False
             for index, key in enumerate(keys):
                 if self.primary_tier.lookup(key, context) is not LookupResult.MISS:
@@ -962,10 +976,18 @@ class TieringOffloadingManager(OffloadingManager):
                 if verdict is LookupResult.MISS:
                     keys = keys[:index]
                     break
+                if remaining == 0:
+                    if not needs_promotion:
+                        assert budget is not None
+                        verdict = budget.blocked(req_id)
+                        assert verdict is not None
+                    keys = keys[:index]
+                    break
                 needs_promotion = True
+                remaining -= 1
             else:
                 verdict = LookupResult.HIT
-            if verdict is LookupResult.RETRY:
+            if verdict in (LookupResult.RETRY, LookupResult.WAIT_BUDGET):
                 continue
 
             self.clear_demand_prefix(req_id)
@@ -984,6 +1006,8 @@ class TieringOffloadingManager(OffloadingManager):
                     context, output.keys_to_store, output.store_spec.chunk_ids.tolist()
                 )
             )
+            if budget is not None:
+                budget.reserve(len(job.keys))
             self._register_job(job, tier_idx)
             self._record_promotion_sources(tier_idx, context, job.keys)
             tier.submit_load(job)

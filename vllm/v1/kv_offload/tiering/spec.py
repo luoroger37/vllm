@@ -347,10 +347,10 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
             )
         if limit and (
             len(self.secondary_tier_configs) != 1
-            or self.secondary_tier_configs[0].get("type") != "mockcfs"
+            or self.secondary_tier_configs[0].get("type") not in {"mockcfs", "eic"}
         ):
             raise ValueError(
-                "max_inflight_l3_read_bytes requires a single MockCFS tier"
+                "max_inflight_l3_read_bytes requires a single MockCFS or EIC tier"
             )
         self.max_inflight_l3_read_bytes = limit
 

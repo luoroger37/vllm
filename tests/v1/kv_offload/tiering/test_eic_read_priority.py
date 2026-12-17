@@ -148,8 +148,9 @@ def job(job_id, name, slots):
     return TransferJob(job_id, keys, np.array(slots), True, ReqContext(req_id=name))
 
 
+@pytest.mark.parametrize("max_pages", [0, 1])
 def test_demand_promotes_and_publishes_shared_prefix_between_steps(
-    eic_tier, monkeypatch
+    eic_tier, monkeypatch, max_pages
 ):
     tier, storage, host = eic_tier
     prefix = [make_offload_key(b"f" + bytes([i]), 8) for i in range(4)]
@@ -167,7 +168,11 @@ def test_demand_promotes_and_publishes_shared_prefix_between_steps(
     region.create_kv_memoryview.return_value = memoryview(host)
     primary = CPUPrimaryTierOffloadingManager(len(host), region)
     manager = TieringOffloadingManager(
-        primary, [tier], event_driven_eic_loads=True, tier_poll_interval_s=60
+        primary,
+        [tier],
+        event_driven_eic_loads=True,
+        tier_poll_interval_s=60,
+        max_inflight_l3_read_bytes=max_pages * host.strides[0],
     )
     complete_write = primary.complete_write
 
@@ -198,15 +203,21 @@ def test_demand_promotes_and_publishes_shared_prefix_between_steps(
         storage.release[ord("f")].set()
         assert finish_poll.wait(5)
         with manager.lock:
+            expected_pages = max_pages or 2
             for context in contexts:
                 assert [primary.lookup(key, context) for key in prefix] == [
-                    LookupResult.HIT,
-                    LookupResult.HIT,
-                    LookupResult.MISS,
-                    LookupResult.MISS,
-                ]
-            assert storage.started == [ord("f"), ord("f")]
-            assert not manager.has_pending_work()
+                    LookupResult.HIT
+                ] * expected_pages + [LookupResult.MISS] * (
+                    len(prefix) - expected_pages
+                )
+            assert storage.started == [ord("f")] * expected_pages
+            if max_pages:
+                assert manager.read_budget.inflight_bytes == host.strides[0]
+                manager.prepare_load(prefix[:expected_pages], contexts[0])
+                manager.complete_load(prefix[:expected_pages], contexts[0])
+                assert manager.read_budget.inflight_bytes == 0
+            else:
+                assert not manager.has_pending_work()
     finally:
         release_probe.set()
         storage.release[ord("f")].set()
