@@ -712,12 +712,13 @@ def test_host_window_and_bounded_replay_same_prefill_batch(state):
 
 
 @pytest.mark.parametrize("r", [1, 17, 31, 32, 33, 63])
-def test_host_window_widens_only_trimmed_rows(state, monkeypatch, r):
+def test_host_window_widens_only_trimmed_rows(state, r):
     """One restored suffix, one 128-token replay and one cold unaligned prompt."""
-    monkeypatch.setenv("VLLM_SWA_HOST_SLOTS", "32")
     state._replay_start_np[1] = 384
     q = [r, 128 + r, 384 + r]
-    b = _input_batch(q, [512 + r, 512 + r, 384 + r], [True] * 3)
+    ends = [512 + r, 512 + r, 384 + r]
+    b = _input_batch(q, ends, [True] * 3)
+    b.swa_snapshot_prompt_lens = np.array(ends, dtype=np.int32)
     replay, build = _prepare(state, b, CUDAGraphMode.NONE)
     assert replay is not None
     expected = _slot_mappings(sum(q))
@@ -738,6 +739,6 @@ def test_host_window_widens_only_trimmed_rows(state, monkeypatch, r):
         _context_row_pool=SimpleNamespace(copy_to_uva=torch.as_tensor),
     )
     assert DSparkSpeculator._context_rows(draft, b).tolist() == rows
-    monkeypatch.setenv("VLLM_SWA_HOST_SLOTS", "0")
+    b.swa_snapshot_prompt_lens = None
     legacy = [*range(r), *range(2 * r, 128 + 2 * r), *range(sum(q) - 128, sum(q))]
     assert DSparkSpeculator._context_rows(draft, b).tolist() == legacy
