@@ -128,6 +128,7 @@ class LookupResult(Enum):
     HIT = auto()
     HIT_PENDING = auto()
     RETRY = auto()
+    WAIT_BUDGET = auto()
 
 
 class OffloadPolicy(Enum):

@@ -2840,6 +2840,7 @@ _SCAN_BEHAVIOR = {
     LookupResult.HIT: (1, 3),
     LookupResult.HIT_PENDING: (1, None),
     LookupResult.RETRY: (3, None),
+    LookupResult.WAIT_BUDGET: (1, None),
     LookupResult.MISS: (3, 0),
 }
 

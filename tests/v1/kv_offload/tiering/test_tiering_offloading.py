@@ -292,8 +292,9 @@ _CASCADE_SUPPLY_BEHAVIOR = {
     # test_cascade_rejects_retry_from_primary. The primary tier resolves every
     # key it holds, so RETRY cannot reach the cascade, and parking on it would
     # have no guarantee of draining, which is what makes parking HIT_PENDING
-    # safe. It is the one case no real primary tier can produce.
+    # safe. The read budget also belongs to the parent, not the primary.
     LookupResult.RETRY: "unreachable",
+    LookupResult.WAIT_BUDGET: "unreachable",
 }
 
 
@@ -2084,16 +2085,18 @@ def test_read_budget_spans_promotion_and_gpu_completion():
         m.on_new_request(req)
     assert m.lookup(x, a) is LookupResult.HIT_PENDING
     assert m.lookup(y, a) is LookupResult.HIT_PENDING
-    assert m.lookup(z, b) is LookupResult.RETRY
+    assert m.lookup(z, b) is LookupResult.WAIT_BUDGET
+    assert m.waiting_for_read_credit(b)
     assert other.lookup(z, ReqContext("other-rank")) is LookupResult.HIT_PENDING
     assert m.lookup(to_keys([8])[0], b) is LookupResult.MISS
     _step_reads(m)
     assert m.lookup(x, a) is LookupResult.HIT
-    assert m.lookup(z, b) is LookupResult.RETRY
+    assert m.lookup(z, b) is LookupResult.WAIT_BUDGET
     m.prepare_load([x, y], a)
     m.on_request_finished(a)
-    assert m.lookup(z, b) is LookupResult.RETRY
+    assert m.lookup(z, b) is LookupResult.WAIT_BUDGET
     m.complete_load([x, y], a)
+    assert not m.waiting_for_read_credit(b)
     assert m.lookup(z, b) is LookupResult.HIT_PENDING
 
 
@@ -2139,8 +2142,9 @@ def test_read_budget_partial_result_and_retry_deadline(monkeypatch):
     monkeypatch.setattr(tier, "submit_load", partial)
     assert m.lookup(x, a) is LookupResult.HIT_PENDING
     assert m.lookup(y, a) is LookupResult.HIT_PENDING
-    assert m.lookup(z, b) is LookupResult.RETRY
+    assert m.lookup(z, b) is LookupResult.WAIT_BUDGET
     m.read_budget.waiting["b"] = 0
+    assert not m.waiting_for_read_credit(b)
     assert m.lookup(z, b) is LookupResult.MISS
     _step_reads(m)
     assert m.lookup(x, a) is LookupResult.HIT

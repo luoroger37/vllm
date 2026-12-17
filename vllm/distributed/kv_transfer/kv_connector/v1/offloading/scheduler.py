@@ -588,6 +588,9 @@ class OffloadingConnectorScheduler:
             default=0,
         )
         self.manager: OffloadingManager = spec.get_manager()
+        self._tiering_manager = (
+            self.manager if isinstance(self.manager, TieringOffloadingManager) else None
+        )
         groups = self.config.kv_group_configs
         single_full_attention_group = (
             len(groups) == 1
@@ -837,6 +840,8 @@ class OffloadingConnectorScheduler:
                     # async lookups (until a miss is detected).
                     defer_lookup = True
                     retry = True
+                case LookupResult.WAIT_BUDGET:
+                    return None
                 case LookupResult.MISS:
                     probed = local_idx
                     break
@@ -877,6 +882,8 @@ class OffloadingConnectorScheduler:
                     consecutive_hits = 0
                     pending_in_window = False
                     required_window = sliding_window_size
+                case LookupResult.WAIT_BUDGET:
+                    return None
                 case LookupResult.MISS:
                     consecutive_hits = 0
                     # This gap rules out the incomplete window to its right.
@@ -1168,6 +1175,8 @@ class OffloadingConnectorScheduler:
                     unconfirmed_bridge_keys.append((group_config, key))
             for _, key in unconfirmed_bridge_keys:
                 result = self.manager.lookup(key, req_status.req_context)
+                if result is LookupResult.WAIT_BUDGET:
+                    return None
                 if result is LookupResult.MISS:
                     max_boundary = bridge_boundary - tokens_per_hash
                     break
@@ -1187,6 +1196,10 @@ class OffloadingConnectorScheduler:
                         )
                 req_status.partial_tail_boundary = boundary
                 return boundary - local_tokens
+            if boundary_pending and self._waiting_for_read_credit(
+                req_status.req_context
+            ):
+                return None
             pending |= boundary_pending
 
         if pending and complete_hit == 0:
@@ -1223,6 +1236,8 @@ class OffloadingConnectorScheduler:
                 req, group_config.group_idx, key_tokens, req_context
             )
             result = self.manager.lookup(key, req_context)
+            if result is LookupResult.WAIT_BUDGET:
+                return False, True
             if result is LookupResult.MISS:
                 return False, pending
             pending |= result is not LookupResult.HIT
@@ -1250,6 +1265,10 @@ class OffloadingConnectorScheduler:
             offloading_context=offloading_context,
         )
         self._req_status[request.request_id] = req_status
+
+    def _waiting_for_read_credit(self, context: ReqContext) -> bool:
+        manager = self._tiering_manager
+        return manager is not None and manager.waiting_for_read_credit(context)
 
     def get_num_new_matched_tokens(
         self,
@@ -1295,6 +1314,9 @@ class OffloadingConnectorScheduler:
                 "Delaying request %s since it still has in-flight transfers",
                 request.request_id,
             )
+            return None, False
+
+        if self._waiting_for_read_credit(req_status.req_context):
             return None, False
 
         req_status.update_offload_keys()

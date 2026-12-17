@@ -128,7 +128,16 @@ class InflightReadBudget:
             return LookupResult.MISS
         now = time.monotonic()
         deadline = self.waiting.setdefault(req_id, now + self.wait_s)
-        return LookupResult.RETRY if now < deadline else LookupResult.MISS
+        return LookupResult.WAIT_BUDGET if now < deadline else LookupResult.MISS
+
+    def waiting_for_credit(self, req_id: str) -> bool:
+        deadline = self.waiting.get(req_id)
+        return (
+            deadline is not None
+            and self.inflight_bytes + self.page_bytes > self.limit
+            and self.staged.get(req_id, 0) + self.page_bytes <= self.limit
+            and time.monotonic() < deadline
+        )
 
     def reserve(self) -> None:
         self.inflight_bytes += self.page_bytes
@@ -905,6 +914,13 @@ class TieringOffloadingManager(OffloadingManager):
         if any_retry:
             return LookupResult.RETRY
         return LookupResult.MISS
+
+    def waiting_for_read_credit(self, req_context: ReqContext) -> bool:
+        budget = self.read_budget
+        if budget is None or req_context.req_id not in budget.waiting:
+            return False
+        self._maybe_process_finished_jobs()
+        return budget.waiting_for_credit(req_context.req_id)
 
     @override
     def get_load_source(
