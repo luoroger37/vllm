@@ -6,6 +6,8 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from vllm.v1.core.swa_exchange import Exchange, RemoteWindows
+
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheManager
     from vllm.v1.request import Request
@@ -24,6 +26,7 @@ class WindowCopy:
     slot: int
     end: int
     blocks: list[list[int]]
+    digest: bytes = b""
 
 
 @dataclass(slots=True)
@@ -38,7 +41,8 @@ class WindowPlan:
 class SwaHostIndex:
     """One ordered scheduler/worker pair owns the directory and pinned pool."""
 
-    def __init__(self, capacity: int, hash_size: int):
+    def __init__(self, capacity: int, hash_size: int, exchange: Exchange | None = None):
+        self.remote = RemoteWindows(exchange) if exchange else None
         self.capacity = capacity
         self.hash_size = hash_size
         self.slots: OrderedDict[Key, int] = OrderedDict()
@@ -53,7 +57,7 @@ class SwaHostIndex:
         # Include vLLM's cache salt, LoRA and MM state via the prefix hash.
         return end, request.block_hashes[end // self.hash_size - 1]
 
-    def lookup(self, request: "Request", end: int) -> int | None:
+    def _eligible(self, request: "Request", end: int) -> Key | None:
         # Only the producers are restored. The suffix has to supply an
         # entire window for both the decoder and the draft before decode.
         params = request.sampling_params
@@ -62,10 +66,38 @@ class SwaHostIndex:
             or params.prompt_logprob_token_ids is not None
         ):
             return None
-        if request.num_prompt_tokens - end < WINDOW:
+        if (
+            request.skip_reading_prefix_cache
+            or request.num_prompt_tokens - end < WINDOW
+        ):
             return None
-        key = self.key(request, end)
-        return self.slots.get(key) if key is not None else None
+        return self.key(request, end)
+
+    def speculate(self, request: "Request", local_end: int) -> None:
+        # The connector may be promoting MLA to Host before it reports
+        # a final (even synchronous) GPU load. The hint is never authoritative.
+        if self.remote is None or request.request_id in self.remote.pending:
+            return
+        hint = (request.kv_transfer_params or {}).get("l3_hit_hint")
+        if type(hint) is not int or not 0 < hint <= request.num_prompt_tokens:
+            hint = (request.num_prompt_tokens - WINDOW) // ALIGN * ALIGN
+        if hint > local_end:
+            self.prefetch(request, hint)
+
+    def prefetch(self, request: "Request", end: int) -> None:
+        if self.remote is not None:
+            key = self._eligible(request, end)
+            if key is not None and key not in self.slots:
+                self.remote.start(request.request_id, key)
+
+    def lookup(self, request: "Request", end: int) -> int | None:
+        key = self._eligible(request, end)
+        if key is not None:
+            if key in self.slots:
+                return self.slots[key]
+            if self.remote is not None:
+                return self.remote.resolve(request.request_id, key)
+        return None
 
     def restore(
         self,
@@ -77,7 +109,11 @@ class SwaHostIndex:
     ) -> None:
         key = self.key(request, end)
         assert key is not None
-        self.slots.move_to_end(key)
+        if slot < self.capacity:
+            self.slots.move_to_end(key)
+        else:
+            assert self.remote is not None
+            self.remote.commit(request.request_id, slot)
         plan.loads.append(self._copy(manager, request.request_id, slot, end))
         request.consumer_kv_start = end
 
@@ -105,7 +141,10 @@ class SwaHostIndex:
         if slot == self.capacity:
             _, slot = self.slots.popitem(last=False)
         self.slots[key] = slot
-        plan.saves[slot] = self._copy(manager, request.request_id, slot, end)
+        copy = self._copy(manager, request.request_id, slot, end)
+        if self.remote is not None:
+            copy.digest = key[1]
+        plan.saves[slot] = copy
 
     @staticmethod
     def _copy(

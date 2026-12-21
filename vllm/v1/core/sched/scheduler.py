@@ -380,7 +380,11 @@ class Scheduler(SchedulerInterface):
                     "V2 bounded-replay prefix caching with 8 SWA-32 groups, "
                     "MLA-64 and TP/PP/CP=1"
                 )
-            self.swa_host = SwaHostIndex(slots, hash_block_size)
+            from vllm.v1.core.swa_exchange import Exchange
+
+            self.swa_host = SwaHostIndex(
+                slots, hash_block_size, Exchange.from_config(vllm_config)
+            )
         self.kv_cache_manager = KVCacheManager(
             kv_cache_config=kv_cache_config,
             max_model_len=self.max_model_len,
@@ -1182,6 +1186,8 @@ class Scheduler(SchedulerInterface):
                             ext_tokens, load_kv_async = 0, False
 
                         if ext_tokens is None:
+                            if self.swa_host is not None:
+                                self.swa_host.speculate(request, block_aligned_local)
                             # The request cannot be scheduled because
                             # the KVConnector couldn't determine
                             # the number of matched tokens.
@@ -1516,6 +1522,12 @@ class Scheduler(SchedulerInterface):
                         self.encoder_cache_manager.free(request)
                     break
 
+                if (
+                    self.swa_host is not None
+                    and self.swa_host.remote is not None
+                    and (host_slot is None or host_slot < self.swa_host.capacity)
+                ):
+                    self.swa_host.remote.discard(request.request_id)
                 if request.swa_restore_end:
                     if host_slot is not None:
                         request.replay_start = 0
@@ -1592,6 +1604,8 @@ class Scheduler(SchedulerInterface):
                     # If loading async, allocate memory and put request
                     # into the WAITING_FOR_REMOTE_KV state.
                     request.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+                    if self.swa_host is not None and not window_loaded:
+                        self.swa_host.prefetch(request, num_computed_tokens)
                     # Set num_computed_tokens even though KVs are not yet loaded.
                     # request.num_computed_tokens will not be used anywhere until
                     # the request finished the KV transfer.
@@ -1898,6 +1912,8 @@ class Scheduler(SchedulerInterface):
         self._pending_encoder_input_ids.pop(request.request_id, None)
         self._inflight_prefills.discard(request)
         request.status = RequestStatus.PREEMPTED
+        if self.swa_host is not None and self.swa_host.remote is not None:
+            self.swa_host.remote.discard(request.request_id)
         request.swa_restore_end = request.consumer_kv_start = 0
         request.num_computed_tokens = 0
         if request.spec_token_ids:
@@ -3140,6 +3156,8 @@ class Scheduler(SchedulerInterface):
         self, request: Request, delay_free_blocks: bool = False
     ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
         assert request.is_finished()
+        if self.swa_host is not None and self.swa_host.remote is not None:
+            self.swa_host.remote.discard(request.request_id)
         request.swa_restore_end = request.consumer_kv_start = 0
 
         if self.aux_output_connector is not None:
@@ -3327,6 +3345,8 @@ class Scheduler(SchedulerInterface):
         reset_successful = self.kv_cache_manager.reset_prefix_cache()
         if reset_successful and self.swa_host is not None:
             self.swa_host.slots.clear()
+            if self.swa_host.remote is not None:
+                self.swa_host.remote.clear()
         if reset_running_requests and not reset_successful:
             raise RuntimeError(
                 "Failed to reset KV cache even when all the running requests are "
@@ -3440,6 +3460,8 @@ class Scheduler(SchedulerInterface):
 
     def shutdown(self) -> None:
         logger.debug_once("[shutdown] Scheduler: start")
+        if self.swa_host is not None and self.swa_host.remote is not None:
+            self.swa_host.remote.clear()
         if self.kv_event_publisher:
             self.kv_event_publisher.shutdown()
         if self.connector is not None:

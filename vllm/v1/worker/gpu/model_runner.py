@@ -832,20 +832,30 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         ]
         self.model_state.initialize_kv_cache(self.kv_cache_config, self.block_tables)
         self.swa_host = None
+        exchange = None
         if slots := envs.VLLM_SWA_HOST_SLOTS:
+            from vllm.v1.core.swa_exchange import Exchange
             from vllm.v1.worker.gpu.swa_host import SwaHostPool
 
+            if not is_profiling:
+                exchange = Exchange.from_config(self.vllm_config)
             self.swa_host = SwaHostPool(
                 slots,
                 self.kv_cache_config,
                 kv_caches_dict,
                 getattr(self.model_state, "decoder_replay_layers", None),
                 self.speculator,
+                exchange,
             )
         if is_profiling:
             self.kv_connector = NO_OP_KV_CONNECTOR
         else:
             self.kv_connector = get_kv_connector(self.vllm_config, kv_caches_dict)
+            if exchange is not None:
+                from vllm.distributed.kv_transfer import get_kv_transfer_group
+
+                assert self.swa_host is not None
+                self.swa_host.connect(exchange, get_kv_transfer_group())
 
             # AuxOutput connector requires resolved kv_cache_config.
             if self.vllm_config.aux_output_config.enabled:
@@ -2696,6 +2706,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         """Release GPU tensors (model weights, KV caches, workspace) so that
         memory is reclaimable when running in the same process."""
         torch.accelerator.synchronize()
+        pool = getattr(self, "swa_host", None)
+        if pool is not None and pool.remote is not None:
+            pool.remote.close()
+            pool.remote = None
         if current_platform.is_rocm():
             # RCCL's ncclCommAbort waits for live graphs that captured the comm:
             # https://github.com/ROCm/rocm-systems/issues/13018
