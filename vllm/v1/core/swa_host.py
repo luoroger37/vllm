@@ -80,7 +80,7 @@ class SwaHostIndex:
             return
         hint = (request.kv_transfer_params or {}).get("l3_hit_hint")
         if type(hint) is not int or not 0 < hint <= request.num_prompt_tokens:
-            hint = (request.num_prompt_tokens - WINDOW) // ALIGN * ALIGN
+            return
         if hint > local_end:
             self.prefetch(request, hint)
 

@@ -3461,7 +3461,7 @@ class Scheduler(SchedulerInterface):
     def shutdown(self) -> None:
         logger.debug_once("[shutdown] Scheduler: start")
         if self.swa_host is not None and self.swa_host.remote is not None:
-            self.swa_host.remote.clear()
+            self.swa_host.remote.close()
         if self.kv_event_publisher:
             self.kv_event_publisher.shutdown()
         if self.connector is not None:

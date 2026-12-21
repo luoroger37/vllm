@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import ctypes
+import time
 
+import msgspec
 import pytest
 
 from vllm.v1.core.swa_directory import SwaDirectory
@@ -11,15 +13,30 @@ from vllm.v1.worker.gpu.swa_remote import read_window, store_generation
 def test_directory_lru_and_miss():
     directory = SwaDirectory(2)
     a, b, c = (bytes([i]) * 32 for i in range(3))
+    d = directory.handle
+    peer = b"reader"
+    d(peer, b"+" + b"p" * 64)
     for key in (a, b):
-        assert not directory.handle(key)
-        directory.handle(key + b"signed-location")
-    assert directory.handle(a) == b"signed-location"
-    directory.handle(c + b"next")
-    assert not directory.handle(b)
-    assert not directory.handle(b"short")
-    assert directory.handle(a) == b"signed-location"
-    assert directory.handle(c) == b"next"
+        assert d(peer, key) == [b""]
+        d(peer, b"=" + key + b"s" * 48)
+    assert d(peer, a) == [b"s" * 48]
+    d(peer, b"=" + c + b"t" * 48)
+    assert d(peer, b) == [b""]
+    assert d(peer, b"short") == [b""]
+    assert d(peer, c) == [b"t" * 48]
+    from unittest.mock import patch
+
+    with patch(
+        "vllm.v1.core.swa_directory.time.monotonic", return_value=time.monotonic() + 6
+    ):
+        assert d(peer, c) == [b""]
+        assert peer in directory.peers
+    directory.expire(time.monotonic() + 6)
+    assert not directory.entries and not directory.peers
+    d(peer, b"+" + b"p" * 64)
+    d(peer, b"=" + a + b"x" * 48)
+    d(peer, b"-")
+    assert not directory.entries and not directory.peers
 
 
 @pytest.mark.parametrize(
@@ -94,9 +111,10 @@ def test_remote_async_mla_fragment(monkeypatch, chunk):
         conn, _ = listener.accept()
         with conn:
             conn.settimeout(1)
-            (end, digest), _deadline = msgspec.msgpack.decode(conn.recv(512))
+            rid, seq, (end, digest), _deadline = msgspec.msgpack.decode(conn.recv(512))
             assert (end, digest) == host.key(req, 512)
-            conn.sendall((1).to_bytes(4, "big"))
+            time.sleep(0.012)
+            conn.sendall(msgspec.msgpack.encode((rid, seq, 1)))
             scheduler.update_from_output(
                 out, create_model_runner_output([], finished_recving={req.request_id})
             )
@@ -107,7 +125,10 @@ def test_remote_async_mla_fragment(monkeypatch, chunk):
             assert out.swa_host_plan.consumer_starts == {req.request_id: 512}
             (copy,) = out.swa_host_plan.loads
             assert copy.slot == 1 and copy.end == 512
-            assert conn.recv(1) == b"+" and not host.remote.pending
+            assert (
+                msgspec.msgpack.decode(conn.recv(512)) == [rid, seq, True]
+                and not host.remote.pending
+            )
 
 
 def test_lease_replaced_on_partial_hit():
@@ -119,24 +140,31 @@ def test_lease_replaced_on_partial_hit():
         listener.bind(b"")
         listener.listen(1)
         listener.settimeout(1)
-        config = Exchange(listener.getsockname(), "", b"", 0.001)
-        client = RemoteWindows(config)
-        client.start("first", (2048, b"a"))
+        client = RemoteWindows(Exchange(listener.getsockname(), "", b""))
+        a, b = (2048, b"a"), (1024, b"b")
+        client.start("first", a)
         conn, _ = listener.accept()
         with conn:
             conn.settimeout(1)
-            assert conn.recv(512)
-            conn.sendall((8).to_bytes(4, "big"))
-            client.start("first", (1024, b"b"))
-            with pytest.raises(ConnectionResetError):
-                conn.recv(1)
-        # Timeout while the peer still holds the second lease must replay.
-        with listener.accept()[0] as conn:
-            assert conn.recv(512)
-            assert client.resolve("first", (1024, b"b")) is None
+            assert msgspec.msgpack.decode(conn.recv(512))[1] == 1
+            conn.sendall(msgspec.msgpack.encode(("first", 1, 8)))
+            client.start("first", b)
+            assert msgspec.msgpack.decode(conn.recv(512)) == ["first", 1, False]
+            assert msgspec.msgpack.decode(conn.recv(512))[1] == 2
+            assert client.resolve("first", b) is None
             assert not client.pending
-            assert conn.recv(1) == b""
-    assert client.resolve("first", (1024, b"b")) is None
+            assert msgspec.msgpack.decode(conn.recv(512)) == ["first", 2, False]
+            assert client.resolve("sync", b) is None
+            assert client.sock.gettimeout() == 0
+            client.start("a", a)
+            client.start("b", b)
+            assert msgspec.msgpack.decode(conn.recv(512))[1] == 3
+            assert msgspec.msgpack.decode(conn.recv(512))[1] == 4
+            conn.sendall(msgspec.msgpack.encode(("b", 4, 10)))
+            conn.sendall(msgspec.msgpack.encode(("a", 3, 20)))
+            assert client.resolve("a", a) == 20
+            assert client.resolve("b", b) == 10
+            client.close()
 
 
 @pytest.mark.parametrize("preempt", [False, True])
@@ -173,7 +201,7 @@ def test_pending_remote_window_is_discarded(monkeypatch, preempt):
                     [req.request_id], RequestStatus.FINISHED_ABORTED
                 )
             assert not host.remote.pending
-            assert conn.recv(1) == b""
+            assert msgspec.msgpack.decode(conn.recv(512)) == [req.request_id, 1, False]
             assert req.swa_restore_end == req.consumer_kv_start == 0
 
 
@@ -191,6 +219,7 @@ def test_no_remote_query_on_ineligible_or_local_prefix(monkeypatch):
     host.speculate(req, 0)
     assert host.lookup(req, 512) is None
     req.sampling_params.prompt_logprobs = None
+    host.speculate(req, 0)
     host.prefetch(req, 576)
     assert host.lookup(req, 576) is None
     host.slots[host.key(req, 512)] = 0
@@ -198,3 +227,67 @@ def test_no_remote_query_on_ineligible_or_local_prefix(monkeypatch):
     assert host.lookup(req, 512) == 0
     host.remote.start.assert_not_called()
     host.remote.resolve.assert_not_called()
+
+    host.slots.clear()
+    req.kv_transfer_params = {"l3_hit_hint": 512}
+    host.speculate(req, 0)
+    host.remote.start.assert_called_once_with(req.request_id, host.key(req, 512))
+
+
+def test_peer_failure_isolates_staging():
+    import threading
+    from collections import deque
+    from unittest.mock import Mock
+
+    from vllm.v1.worker.gpu.swa_remote import Location, RemotePool
+
+    pool = RemotePool.__new__(RemotePool)
+    pool.lock = threading.Lock()
+    pool.cooldown = {}
+    pool.free = deque([1])
+    pool.leases = {}
+    pool.engine = Mock()
+    pool.engine.transfer_sync_read.return_value = -1
+    pool.size = 128
+    pool.base = 0
+    peer = Location("failed", 1, 2, "src", 0)
+    for i in range(2):
+        pool.leases["a", i] = None
+        pool._read(None, ("a", i), (128, b"x"), time.monotonic() + 2, peer)
+        assert pool._cooling("failed") and not pool._cooling("ok")
+        assert not pool.leases and list(pool.free) == [1]
+    pool.engine.transfer_sync_read.assert_called_once()
+
+
+def test_no_wait_even_with_outstanding_window():
+    import socket
+    from unittest.mock import patch
+
+    from vllm.v1.core.swa_exchange import Exchange, RemoteWindows
+
+    key = (128, b"a")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener:
+        listener.bind(b"")
+        listener.listen()
+        client = RemoteWindows(Exchange(listener.getsockname(), "", b""))
+        with patch(
+            "vllm.v1.core.swa_exchange.time.monotonic", return_value=1.0
+        ) as clock:
+            client.start("a", key)
+            client.start("b", key)
+            client.start("c", key)
+            conn, _ = listener.accept()
+            with conn:
+                assert not client.sock.getblocking()
+                assert client.resolve("missing", key) is None
+                assert client.resolve("a", key) is None
+                conn.send(msgspec.msgpack.encode(("b", 2, 7)))
+                clock.return_value = 1.042
+                assert client.resolve("b", key) == 7
+                client.commit("b", 7)
+                conn.send(msgspec.msgpack.encode(("c", 3, 8)))
+                clock.return_value = 1.201
+                assert client.resolve("c", key) == 8
+                client.discard("c")
+                assert not client.pending
+        client.close()

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""One local socket per tentative lease. Only a committed load owns a GPU copy."""
+"""Nonblocking Scheduler end of one multiplexed connection per local DP."""
 
 import hmac
 import socket
@@ -23,7 +23,7 @@ class RemoteConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     namespace: Name
     layout_key: Name
     secret_file: Name
-    timeout_ms: Annotated[int, msgspec.Meta(ge=1, le=100)] = 5
+    staging: Annotated[int, msgspec.Meta(ge=1, le=256)] = 32
 
 
 @dataclass(frozen=True)
@@ -31,7 +31,7 @@ class Exchange:
     address: bytes
     directory: str
     secret: bytes
-    timeout: float
+    staging: int = 32
 
     @classmethod
     def from_config(cls, config: "VllmConfig") -> "Exchange | None":
@@ -53,34 +53,53 @@ class Exchange:
             b"\0vllm-swa-" + hmac.digest(key, local, "sha256"),
             opts.directory,
             key,
-            opts.timeout_ms / 1000,
+            opts.staging,
         )
 
 
 @dataclass
 class Pending:
     key: Key
-    channel: socket.socket
-    deadline: float
+    seq: int
     slot: int | None = None
 
 
 class RemoteWindows:
-    """Scheduler end. A miss never reserves GPU pages or changes the MLA hit."""
+    """A sequence tag separates retries and reuse of a request ID."""
 
     def __init__(self, config: Exchange):
         self.config = config
         self.pending: dict[str, Pending] = {}
+        self.sock: socket.socket | None = None
+        self.seq = 0
+
+    def close(self) -> None:
+        self.pending.clear()
+        if self.sock is not None:
+            self.sock.close()
+            self.sock = None
 
     def discard(self, rid: str) -> None:
         item = self.pending.pop(rid, None)
         if item is not None:
-            item.channel.close()
+            self._send((rid, item.seq, False))
 
     def clear(self) -> None:
-        for item in self.pending.values():
-            item.channel.close()
-        self.pending.clear()
+        for rid in list(self.pending):
+            self.discard(rid)
+
+    def _send(self, message: tuple) -> bool:
+        try:
+            if self.sock is None:
+                self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+                self.sock.setblocking(False)
+                self.sock.connect(self.config.address)
+            self.sock.send(msgspec.msgpack.encode(message))
+            return True
+        except OSError:
+            # Closing the connection also revokes every uncommitted lease.
+            self.close()
+            return False
 
     def start(self, rid: str, key: Key) -> None:
         item = self.pending.get(rid)
@@ -88,38 +107,41 @@ class RemoteWindows:
             if item.key == key:
                 return
             self.discard(rid)
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-        deadline = time.monotonic() + self.config.timeout
-        try:
-            sock.setblocking(False)
-            sock.connect(self.config.address)
-            sock.sendall(msgspec.msgpack.encode((key, deadline)))
-        except OSError:
-            sock.close()
-            return
-        self.pending[rid] = Pending(key, sock, deadline)
+        self.seq += 1
+        expires = time.monotonic() + 0.2
+        if self._send((rid, self.seq, key, expires)):
+            self.pending[rid] = Pending(key, self.seq)
 
     def resolve(self, rid: str, key: Key) -> int | None:
-        self.start(rid, key)
         item = self.pending.get(rid)
-        if item is None or item.slot is not None:
-            return item.slot if item else None
-        try:
-            # A queued completion is valid even when MLA took much longer.
-            item.channel.settimeout(max(0, item.deadline - time.monotonic()))
-            reply = item.channel.recv(4)
-        except OSError:
-            reply = b""
-        if len(reply) != 4:
-            self.discard(rid)
+        if item is None:
             return None
-        item.slot = int.from_bytes(reply, "big")
-        return item.slot
+        # The deadline limits pending I/O. Once acknowledged, a slot belongs
+        # to this request until commit, discard or disconnect.
+        if item.key == key:
+            assert self.sock is not None
+            while item.slot is None:
+                try:
+                    packet = self.sock.recv(4096)
+                except BlockingIOError:
+                    break
+                except OSError:
+                    self.close()
+                    return None
+                if not packet:
+                    self.close()
+                    return None
+                name, seq, slot = msgspec.msgpack.decode(packet)
+                other = self.pending.get(name)
+                if other and other.seq == seq:
+                    other.slot = slot
+            if item.slot is not None:
+                return item.slot
+        self.discard(rid)
+        return None
 
     def commit(self, rid: str, slot: int) -> None:
         item = self.pending.pop(rid)
         assert item.slot == slot
-        with item.channel:
-            # The dispatch already relies on this live worker. It is now
-            # responsible for recycling the slot after its H2D event.
-            item.channel.sendall(b"+")
+        if not self._send((rid, item.seq, True)):
+            raise RuntimeError("lost SWA worker during committed GPU dispatch")

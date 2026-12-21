@@ -66,9 +66,9 @@ class SwaHostPool:
         if exchange is not None:
             import msgspec
 
-            from vllm.v1.worker.gpu.swa_remote import HEADER, STAGING
+            from vllm.v1.worker.gpu.swa_remote import HEADER
 
-            header, extra = HEADER, STAGING
+            header, extra = HEADER, exchange.staging + 1
             self.layout = msgspec.msgpack.encode((names, indices, sizes, WINDOW, PAGE))
         self.host = torch.empty(
             (capacity + extra, int(offsets[-1]) + header),
