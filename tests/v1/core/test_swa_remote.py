@@ -1,42 +1,87 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import ctypes
+import mmap
+import os
+import subprocess
 import time
+from pathlib import Path
 
 import msgspec
 import pytest
 
-from vllm.v1.core.swa_directory import SwaDirectory
-from vllm.v1.worker.gpu.swa_remote import read_window, store_generation
+from vllm.v1.core import swa_directory
+from vllm.v1.worker.gpu.swa_remote import (
+    Region,
+    read_shared,
+    read_window,
+    store_generation,
+)
 
 
-def test_directory_lru_and_miss():
-    directory = SwaDirectory(2)
-    a, b, c = (bytes([i]) * 32 for i in range(3))
-    d = directory.handle
-    peer = b"reader"
-    d(peer, b"+" + b"p" * 64)
-    for key in (a, b):
-        assert d(peer, key) == [b""]
-        d(peer, b"=" + key + b"s" * 48)
-    assert d(peer, a) == [b"s" * 48]
-    d(peer, b"=" + c + b"t" * 48)
-    assert d(peer, b) == [b""]
-    assert d(peer, b"short") == [b""]
-    assert d(peer, c) == [b"t" * 48]
-    from unittest.mock import patch
+def test_directory_lru_and_miss(tmp_path):
+    exe = tmp_path / "directory"
+    cpp = Path(swa_directory.__file__).with_suffix(".cpp")
+    subprocess.run(["g++", "-std=c++17", cpp, "-o", exe], check=True)
+    with subprocess.Popen([exe, "127.0.0.1", "0", "2"], stdout=subprocess.PIPE) as proc:
+        try:
+            port = int(proc.stdout.readline())
+            publisher, reader = (
+                swa_directory.DirectoryClient(f"tcp://127.0.0.1:{port}")
+                for _ in range(2)
+            )
+            a, b, c = (bytes([i]) * 32 for i in range(3))
+            put, get = publisher.rpc, reader.rpc
+            assert put(b".") == b"?"
+            assert put(b"+" + b"p" * 64) == b"+"
+            assert put(b".") == b"ok"
+            assert list(swa_directory.peers(get(b"+" + b"q" * 64))) == [b"p" * 64]
+            assert list(swa_directory.peers(put(b"."))) == [b"q" * 64]
+            for key in (a, b):
+                assert get(key) == b""
+                assert put(b"=" + key + b"s" * 48) == b"ok"
+            assert get(a) == b"s" * 48
+            assert put(b"=" + c + b"t" * 48) == b"ok"
+            assert get(b) == b""
+            assert get(c) == b"t" * 48
+            assert put(b"-") == b"ok"
+            assert get(c) == b""
+            assert put(b".") == b"?"
+            assert get(b".") == b"+"
+            assert get(b".") == b"ok"
+            publisher.close()
+            reader.close()
+        finally:
+            proc.terminate()
 
-    with patch(
-        "vllm.v1.core.swa_directory.time.monotonic", return_value=time.monotonic() + 6
-    ):
-        assert d(peer, c) == [b""]
-        assert peer in directory.peers
-    directory.expire(time.monotonic() + 6)
-    assert not directory.entries and not directory.peers
-    d(peer, b"+" + b"p" * 64)
-    d(peer, b"=" + a + b"x" * 48)
-    d(peer, b"-")
-    assert not directory.entries and not directory.peers
+
+def test_shared_generation_and_owner(monkeypatch):
+    fd = os.memfd_create("swa-test")
+    os.ftruncate(fd, 256)
+    region = Region(os.getpid(), fd, os.fstat(fd).st_ino, 0, 256)
+    dst = ctypes.create_string_buffer(128)
+
+    def read():
+        return read_shared(region, 128, ctypes.addressof(dst), 128, 2)
+
+    try:
+        with mmap.mmap(fd, 256) as mem:
+            mem[128:136] = (2).to_bytes(8, "little")
+            mem[192:] = b"8" * 64
+            assert read() == "hit" and dst[64:] == mem[192:]
+            copy = ctypes.memmove
+
+            def overwrite(*args):
+                copy(*args)
+                mem[128:136] = (4).to_bytes(8, "little")
+
+            monkeypatch.setattr(ctypes, "memmove", overwrite)
+            assert read() == "stale"
+            mem[128:136] = (3).to_bytes(8, "little")
+            assert read() == "stale"
+    finally:
+        os.close(fd)
+    assert read() in ("error", "stale")
 
 
 @pytest.mark.parametrize(

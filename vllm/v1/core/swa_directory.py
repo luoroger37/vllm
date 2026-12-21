@@ -1,81 +1,53 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""In-memory SWA locations. Only opaque keys and signed descriptors cross here."""
+"""Persistent TCP client for the SWA directory. One caller per connection."""
 
-import argparse
-import time
-from collections import OrderedDict
-
-import zmq
+import socket
+from collections.abc import Iterator
 
 
-class SwaDirectory:
-    def __init__(self, capacity: int):
-        if capacity <= 0:
-            raise ValueError("capacity must be positive")
-        self.capacity = capacity
-        self.entries: OrderedDict[bytes, tuple[bytes, bytes, float]] = OrderedDict()
-        self.peers: dict[bytes, tuple[float, bytes]] = {}
-
-    def expire(self, now: float) -> None:
-        for owner, (until, _) in list(self.peers.items()):
-            if until <= now:
-                self.withdraw(owner)
-
-    def withdraw(self, owner: bytes) -> None:
-        self.peers.pop(owner, None)
-        for key in [k for k, (peer, _, _) in self.entries.items() if peer == owner]:
-            del self.entries[key]
-
-    def handle(self, owner: bytes, frame: bytes) -> list[bytes]:
-        if len(frame) == 32:
-            hit = self.entries.get(frame)
-            if hit is None:
-                return [b""]
-            if hit[2] <= time.monotonic():
-                del self.entries[frame]
-                return [b""]
-            self.entries.move_to_end(frame)
-            return [hit[1]]
-        if frame == b"-":
-            self.withdraw(owner)
-        elif frame.startswith(b"+") and len(frame) > 33:
-            if owner in self.peers or len(self.peers) < self.capacity:
-                self.peers[owner] = (time.monotonic() + 5, frame[1:])
-            return [v for k, (_, v) in self.peers.items() if k != owner] or [b""]
-        elif owner in self.peers and len(frame) > 64 and frame.startswith(b"="):
-            key = frame[1:33]
-            self.entries[key] = (owner, frame[33:], time.monotonic() + 5)
-            self.entries.move_to_end(key)
-            if len(self.entries) > self.capacity:
-                self.entries.popitem(last=False)
-        return [b""]
-
-    def serve(self, address: str) -> None:
-        with zmq.Context() as context, context.socket(zmq.ROUTER) as server:
-            server.maxmsgsize = 1024
-            server.linger = 0
-            server.bind(address)
-            tick = 0.0
-            while True:
-                now = time.monotonic()
-                if now >= tick:
-                    self.expire(now)
-                    tick = now + 0.25
-                if not server.poll(250):
-                    continue
-                frames = server.recv_multipart()
-                if len(frames) != 3 or frames[1]:
-                    continue
-                owner, _, body = frames
-                server.send_multipart(
-                    [owner, b"", *self.handle(owner, body)], zmq.DONTWAIT
-                )
+def peers(reply: bytes) -> Iterator[bytes]:
+    """Membership changes include a snapshot of length-prefixed signed peers."""
+    offset = 1
+    while offset + 2 <= len(reply):
+        size = int.from_bytes(reply[offset : offset + 2], "big")
+        offset += 2
+        if size > 1024 or offset + size > len(reply):
+            return
+        yield reply[offset : offset + size]
+        offset += size
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--bind", required=True)
-    parser.add_argument("--capacity", type=int, required=True)
-    args = parser.parse_args()
-    SwaDirectory(args.capacity).serve(args.bind)
+class DirectoryClient:
+    def __init__(self, address: str):
+        host, port = address.removeprefix("tcp://").rsplit(":", 1)
+        self.address = host, int(port)
+        self.sock: socket.socket | None = None
+
+    def close(self) -> None:
+        if self.sock is not None:
+            self.sock.close()
+            self.sock = None
+
+    def rpc(self, frame: bytes) -> bytes | None:
+        try:
+            if self.sock is None:
+                self.sock = socket.create_connection(self.address, timeout=0.02)
+                self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            self.sock.sendall(len(frame).to_bytes(2, "big") + frame)
+            # One request outstanding, so the next frame can never be coalesced.
+            data = self.sock.recv(4096)
+            if len(data) == 1:
+                data += self.sock.recv(1)
+            if len(data) < 2:
+                raise ConnectionError("directory closed")
+            size = int.from_bytes(data[:2], "big") + 2
+            while len(data) < size:
+                chunk = self.sock.recv(size - len(data))
+                if not chunk:
+                    raise ConnectionError("incomplete directory reply")
+                data += chunk
+            return data[2:]
+        except OSError:
+            self.close()
+            return None

@@ -4,6 +4,8 @@
 
 import ctypes as ct
 import hmac
+import mmap
+import os
 import secrets
 import select
 import socket
@@ -11,14 +13,16 @@ import threading
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 from typing import TYPE_CHECKING
 
 import msgspec
+import numpy as np
 import torch
-import zmq
 from prometheus_client import Counter, Gauge, Histogram
 
 from vllm.logger import init_logger
+from vllm.v1.core.swa_directory import DirectoryClient, peers
 from vllm.v1.core.swa_exchange import Exchange, Key
 
 if TYPE_CHECKING:
@@ -75,12 +79,71 @@ _compare.restype = ct.c_bool
 _SEQ_CST = 5
 
 
+_load = _atomic.__atomic_load_8
+_load.argtypes = [ct.c_void_p, ct.c_int]
+_load.restype = ct.c_uint64
+
+
+class Region(msgspec.Struct, frozen=True, array_like=True):
+    pid: int
+    fd: int
+    inode: int
+    base: int
+    length: int
+
+
+def shared_pool(rows: int, width: int) -> tuple[torch.Tensor, int]:
+    """Use the same pinned bytes for CUDA, local readers and the TE MR."""
+    fd = os.memfd_create("swa-host")
+    length = rows * width
+    try:
+        os.ftruncate(fd, length)
+        data = mmap.mmap(fd, length)
+        host = torch.frombuffer(data, dtype=torch.uint8).view(rows, width)
+        err = torch.cuda.cudart().cudaHostRegister(host.data_ptr(), length, 0)
+        if int(err):
+            raise RuntimeError(f"SWA cudaHostRegister: {err}")
+        return host, fd
+    except (RuntimeError, OSError, ValueError):
+        os.close(fd)
+        raise
+
+
+@lru_cache(maxsize=16)
+def _mapping(region: Region) -> np.ndarray:
+    # Do not map staging or scratch slots into a peer. PID and FD may be
+    # reused on restart, so check the signed inode of the opened descriptor.
+    with open(f"/proc/{region.pid}/fd/{region.fd}", "rb") as source:
+        if os.fstat(source.fileno()).st_ino != region.inode:
+            raise FileNotFoundError("SWA pool replaced")
+        view = mmap.mmap(source.fileno(), region.length, access=mmap.ACCESS_READ)
+    return np.frombuffer(view, dtype=np.uint8)
+
+
+def read_shared(region: Region, src: int, dst: int, size: int, expected: int) -> str:
+    offset = src - region.base
+    if offset < 0 or offset + size > region.length or offset % size:
+        return "stale"
+    try:
+        view = _mapping(region)
+        if os.stat(f"/proc/{region.pid}/fd/{region.fd}").st_ino != region.inode:
+            return "stale"
+    except (OSError, ValueError):
+        return "error"
+    addr = view.ctypes.data + offset
+    if expected & 1 or not expected or _load(addr, _SEQ_CST) != expected:
+        return "stale"
+    ct.memmove(dst, addr, size)
+    return "hit" if _load(addr, _SEQ_CST) == expected else "stale"
+
+
 class Location(msgspec.Struct, array_like=True):
     endpoint: str
     address: int
     generation: int
     engine_id: str
     dp: int
+    region: Region | None = None
 
 
 def read_window(
@@ -103,7 +166,9 @@ def read_window(
 class RemotePool:
     """Only the owning GPU process uses its MooncakeConnector's engine."""
 
-    def __init__(self, config: Exchange, worker, host: torch.Tensor, layout: bytes):
+    def __init__(
+        self, config: Exchange, worker, host: torch.Tensor, layout: bytes, fd: int
+    ):
         self.config = config
         self.engine = worker.engine
         self.endpoint = f"{worker.hostname}:{worker.rpc_port}"
@@ -114,6 +179,9 @@ class RemotePool:
         self.size = host.stride(0)
         assert self.base % HEADER == self.size % HEADER == 0 and host.is_pinned()
         self.capacity = len(host) - config.staging - 1
+        self.region = Region(
+            os.getpid(), fd, os.fstat(fd).st_ino, self.base, self.capacity * self.size
+        )
         self.scratch = self.base + (len(host) - 1) * self.size
         self.generation = secrets.randbits(62) << 1
         self.free = deque(range(self.capacity, len(host) - 1))
@@ -124,19 +192,20 @@ class RemotePool:
         self.stop = threading.Event()
         self.changed = threading.Event()
         self.latest: dict[int, bytes] = {}
-        self.local = threading.local()
         self.server = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         self.server.bind(config.address)
         self.server.listen(1)
         self.server.settimeout(0.1)
         if self.engine.register_memory(self.base, host.nbytes) != 0:
             self.server.close()
+            self._unpin()
             raise RuntimeError("cannot register SWA pinned pool")
-        self.context = zmq.Context()
+        self.lookup = DirectoryClient(config.directory)
+        self.publish_client = DirectoryClient(config.directory)
         # One connected query socket per DP. Never run TE calls on this
         # thread: even a single dead owner can keep one reader busy for seconds.
         self.queries = ThreadPoolExecutor(1, thread_name_prefix="swa_query")
-        self.queries.submit(self._rpc, b"").result()
+        self.queries.submit(self.lookup.rpc, b"").result()
         self.readers = ThreadPoolExecutor(4, thread_name_prefix="swa_read")
         self.warmer = ThreadPoolExecutor(1, thread_name_prefix="swa_warm")
         self.saves = ThreadPoolExecutor(1, thread_name_prefix="swa_save")
@@ -154,32 +223,25 @@ class RemotePool:
         self.server.close()
         for pool in (self.warmer, self.queries, self.readers, self.loads, self.saves):
             pool.shutdown()
-        self.context.destroy(linger=0)
+        _mapping.cache_clear()
+        self.lookup.close()
+        self.publish_client.close()
         # Peers that raced withdrawal may already have posted a READ.
         time.sleep(0.05)
         if self.engine.unregister_memory(self.base) != 0:
             raise RuntimeError("cannot deregister SWA pinned pool")
 
-    def _rpc(self, frame: bytes) -> list[bytes]:
-        sock = getattr(self.local, "sock", None)
-        if sock is None:
-            sock = self.context.socket(zmq.REQ)
-            sock.linger = 0
-            sock.maxmsgsize = 1024
-            sock.rcvtimeo = sock.sndtimeo = 20
-            sock.connect(self.config.directory)
-            self.local.sock = sock
-        try:
-            sock.send(frame)
-            return sock.recv_multipart()
-        except zmq.Again:
-            sock.close()
-            self.local.sock = None
-            return []
+        self._unpin()
+
+    def _unpin(self) -> None:
+        os.close(self.region.fd)
+        err = torch.cuda.cudart().cudaHostUnregister(self.base)
+        if int(err):
+            raise RuntimeError(f"SWA cudaHostUnregister: {err}")
 
     def _sign(self, key: bytes, addr: int, generation: int) -> bytes:
         body = msgspec.msgpack.encode(
-            Location(self.endpoint, addr, generation, *self.identity)
+            Location(self.endpoint, addr, generation, *self.identity, self.region)
         )
         return hmac.digest(self.secret, key + body, "sha256") + body
 
@@ -192,7 +254,15 @@ class RemotePool:
         peer = msgspec.msgpack.decode(body, type=Location)
         return None if peer.endpoint == self.endpoint else peer
 
+    def _same_host(self, peer: Location) -> bool:
+        return (
+            peer.region is not None
+            and self.endpoint.rsplit(":", 1)[0] == peer.endpoint.rsplit(":", 1)[0]
+        )
+
     def _warm(self, peer: Location) -> None:
+        if self._same_host(peer):
+            return
         # Tiny reads open only a subset of the QPs used by striped transfers.
         for size in (8,) + (self.size,) * 8:
             if self.stop.is_set() or self._cooling(peer.endpoint):
@@ -215,33 +285,40 @@ class RemotePool:
         known: set[str] = set()
         sent: dict[int, bytes] = {}
         heartbeat = 0.0
+        rpc = self.publish_client.rpc
         while not self.stop.is_set():
             self.changed.clear()
             now = time.monotonic()
             if now >= heartbeat:
-                peers = self._rpc(hello)
-                if peers:
+                reply = rpc(b".")
+                if reply == b"?":
+                    # A new directory or connection knows none of our live slots.
+                    reply = rpc(hello)
+                    sent.clear()
+                if reply and reply.startswith(b"+"):
                     current = set()
-                    for data in peers:
+                    for data in peers(reply):
                         peer = self._peer(b"+", data)
                         if peer:
                             current.add(peer.endpoint)
                             if peer.endpoint not in known:
                                 self.warmer.submit(self._warm, peer)
                     known = current
-                    sent.clear()
-                heartbeat = now + 1
+                heartbeat = now + (3 if reply else 1)
                 with self.lock:
                     self.cooldown = {k: t for k, t in self.cooldown.items() if t > now}
                     _levels.labels("circuit").set(len(self.cooldown))
             for slot, frame in self.latest.copy().items():
                 if self.stop.is_set() or sent.get(slot) == frame:
                     continue
-                if not self._rpc(frame):
+                status = rpc(frame)
+                if status != b"ok":
+                    if status == b"?":
+                        heartbeat = 0.0
                     break
                 sent[slot] = frame
             self.changed.wait(max(0.0, heartbeat - time.monotonic()))
-        self._rpc(b"-")
+        rpc(b"-")
 
     def invalidate(self, copies) -> None:
         self.generation += 2
@@ -328,14 +405,14 @@ class RemotePool:
     def _lookup(self, conn, token, window: Key, deadline: float) -> None:
         key = self._key(window)
         start = time.monotonic()
-        reply = self._rpc(key)
+        reply = self.lookup.rpc(key)
         elapsed = time.monotonic() - start
-        peer = self._peer(key, reply[0]) if reply else None
+        peer = self._peer(key, reply) if reply else None
         _directory.observe(elapsed)
         with self.lock:
             if peer is None:
                 self.leases.pop(token, None)
-                _results.labels("miss" if reply else "timeout").inc()
+                _results.labels("miss" if reply is not None else "timeout").inc()
                 return
             # At most one in-flight transfer per peer, even before its first
             # failure. Other peers and P->D continue on their own lanes.
@@ -377,15 +454,22 @@ class RemotePool:
                 _results.labels(result).inc()
                 return
         start = time.monotonic()
-        result = read_window(
-            self.engine,
-            self.base + slot * self.size,
-            self.size,
-            peer.endpoint,
-            peer.address,
-            peer.generation,
-        )
-        _rdma.observe(time.monotonic() - start)
+        dst = self.base + slot * self.size
+        if self._same_host(peer):
+            assert peer.region is not None
+            result = read_shared(
+                peer.region, peer.address, dst, self.size, peer.generation
+            )
+        else:
+            result = read_window(
+                self.engine,
+                dst,
+                self.size,
+                peer.endpoint,
+                peer.address,
+                peer.generation,
+            )
+            _rdma.observe(time.monotonic() - start)
         if result == "error":
             self._trip(peer.endpoint)
         with self.lock:

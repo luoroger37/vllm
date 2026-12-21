@@ -62,20 +62,22 @@ class SwaHostPool:
         offsets = self.sizes.cumsum()
         self.remote: RemotePool | None = None
         self.capacity = capacity
-        header = extra = 0
+        header = 0
+        width = int(offsets[-1])
         if exchange is not None:
             import msgspec
 
-            from vllm.v1.worker.gpu.swa_remote import HEADER
+            from vllm.v1.worker.gpu.swa_remote import HEADER, shared_pool
 
-            header, extra = HEADER, exchange.staging + 1
+            header = HEADER
             self.layout = msgspec.msgpack.encode((names, indices, sizes, WINDOW, PAGE))
-        self.host = torch.empty(
-            (capacity + extra, int(offsets[-1]) + header),
-            dtype=torch.uint8,
-            device="cpu",
-            pin_memory=True,
-        )
+            self.host, self.fd = shared_pool(
+                capacity + exchange.staging + 1, width + header
+            )
+        else:
+            self.host = torch.empty(
+                (capacity, width), dtype=torch.uint8, device="cpu", pin_memory=True
+            )
         self.offsets = offsets - self.sizes + self.host.data_ptr() + header
         self.pending: Collection[WindowCopy] = ()
 
@@ -92,7 +94,7 @@ class SwaHostPool:
         worker = connector.connector_worker
         if worker is None or not worker.is_kv_producer:
             raise ValueError("remote SWA requires a Mooncake Prefill producer")
-        self.remote = RemotePool(exchange, worker, self.host, self.layout)
+        self.remote = RemotePool(exchange, worker, self.host, self.layout, self.fd)
 
     def begin(self, plan: WindowPlan) -> None:
         if plan.loads:
