@@ -29,6 +29,8 @@ class WindowCopy:
 @dataclass(slots=True)
 class WindowPlan:
     loads: list[WindowCopy] = field(default_factory=list)
+    # A load happens once. Its visibility bound can span multiple steps.
+    consumer_starts: dict[str, int] = field(default_factory=dict)
     # At most one writer per slot, even if a batch exceeds the capacity.
     saves: dict[int, WindowCopy] = field(default_factory=dict)
 
@@ -54,7 +56,13 @@ class SwaHostIndex:
     def lookup(self, request: "Request", end: int) -> int | None:
         # Only the producers are restored. The suffix has to supply an
         # entire window for both the decoder and the draft before decode.
-        if request.num_tokens - end < WINDOW:
+        params = request.sampling_params
+        if params is not None and (
+            params.prompt_logprobs is not None
+            or params.prompt_logprob_token_ids is not None
+        ):
+            return None
+        if request.num_prompt_tokens - end < WINDOW:
             return None
         key = self.key(request, end)
         return self.slots.get(key) if key is not None else None
@@ -71,6 +79,7 @@ class SwaHostIndex:
         assert key is not None
         self.slots.move_to_end(key)
         plan.loads.append(self._copy(manager, request.request_id, slot, end))
+        request.consumer_kv_start = end
 
     def save(
         self,
@@ -80,6 +89,11 @@ class SwaHostIndex:
         count: int,
     ) -> None:
         end = request.num_computed_tokens + count
+        start = request.consumer_kv_start
+        if start:
+            plan.consumer_starts[request.request_id] = start
+            if end >= start + WINDOW:
+                request.consumer_kv_start = 0
         # Save the window at the final aligned boundary after the prompt runs.
         if end != request.num_prompt_tokens or request.skip_reading_prefix_cache:
             return

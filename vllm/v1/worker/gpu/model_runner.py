@@ -1654,10 +1654,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             has_structured_output_reqs=scheduler_output.has_structured_output_requests,
             prompt_lens=prompt_lens,
             fast_prefill=fast_prefill,
-            swa_restore_ends=(
-                {item.req_id: item.end for item in scheduler_output.swa_host_plan.loads}
+            consumer_kv_starts=(
+                scheduler_output.swa_host_plan.consumer_starts
                 if scheduler_output.swa_host_plan
-                and scheduler_output.swa_host_plan.loads
                 else None
             ),
             max_query_len=(

@@ -416,7 +416,7 @@ def _host_scheduler(
 
 @pytest.mark.parametrize("suffix", [1, 32, 64, 127, 128, 129, 192, 256])
 @pytest.mark.parametrize("chunk", [0, 64, 128])
-def test_host_needs_a_full_first_window(monkeypatch, suffix, chunk):
+def test_host_needs_a_full_prompt_suffix(monkeypatch, suffix, chunk):
     scheduler = _host_scheduler(monkeypatch, 1, chunk=chunk)
     (seed,) = create_requests(1, num_tokens=512, block_size=32, max_tokens=1)
     scheduler.add_request(seed)
@@ -430,7 +430,7 @@ def test_host_needs_a_full_first_window(monkeypatch, suffix, chunk):
     scheduler.add_request(follow)
     step = scheduler.schedule()
     row = _new_req_data(step, follow)
-    fast = suffix >= 128 and chunk != 64
+    fast = suffix >= 128
     assert (row.num_computed_tokens, row.replay_start) == (
         (512, 0) if fast else (384, 384)
     )
@@ -438,6 +438,68 @@ def test_host_needs_a_full_first_window(monkeypatch, suffix, chunk):
     assert step.num_scheduled_tokens["follow"] == min(
         chunk or 8192, suffix + (0 if fast else 128)
     )
+
+
+@pytest.mark.parametrize("chunk", [1, 16, 32, 64])
+def test_host_fragments_keep_bound_without_reloading(monkeypatch, chunk):
+    scheduler = _host_scheduler(monkeypatch, 1)
+    (seed,) = create_requests(1, num_tokens=512, block_size=32, max_tokens=1)
+    _prefill(scheduler, seed)
+    (follow,) = create_requests(
+        1, num_tokens=704, block_size=32, req_ids=["follow"], max_tokens=1
+    )
+    scheduler.add_request(follow)
+    scheduler.max_num_scheduled_tokens = chunk
+    for offset in range(0, 192, chunk):
+        step = scheduler.schedule()
+        assert step.num_scheduled_tokens == {"follow": chunk}
+        plan = step.swa_host_plan
+        assert [c.end for c in plan.loads] == ([512] if not offset else [])
+        assert plan.consumer_starts == ({"follow": 512} if offset < 128 else {})
+        assert follow.replay_start == 0
+        scheduler.update_from_output(step, _step_output(step, [follow]))
+    assert follow.is_finished()
+    assert follow.swa_restore_end == follow.consumer_kv_start == 0
+
+
+@pytest.mark.parametrize("mode", ["logprobs", "zero", "ids"])
+def test_host_excludes_full_row_requests(monkeypatch, mode):
+    scheduler = _host_scheduler(monkeypatch, 1)
+    (seed,) = create_requests(1, num_tokens=512, block_size=32, max_tokens=1)
+    _prefill(scheduler, seed)
+    (req,) = create_requests(1, num_tokens=640, block_size=32)
+    host = scheduler.swa_host
+    assert host.lookup(req, 512) == 0
+    if mode == "ids":
+        req.sampling_params.prompt_logprob_token_ids = [5]
+    else:
+        req.sampling_params.prompt_logprobs = int(mode == "logprobs")
+    assert host.lookup(req, 512) is None
+
+
+@pytest.mark.parametrize("preempt", [False, True])
+def test_host_discard_bound_on_abort_or_preemption(monkeypatch, preempt):
+    scheduler = _host_scheduler(monkeypatch, 1)
+    (seed,) = create_requests(1, num_tokens=512, block_size=32, max_tokens=1)
+    _prefill(scheduler, seed)
+    (req,) = create_requests(1, num_tokens=640, block_size=32, req_ids=["follow"])
+    scheduler.max_num_scheduled_tokens = 16
+    scheduler.add_request(req)
+    step = scheduler.schedule()
+    assert step.swa_host_plan.consumer_starts == {"follow": 512}
+    scheduler.update_from_output(step, _step_output(step, [req]))
+    if preempt:
+        scheduler.running.remove(req)
+        scheduler._preempt_request(req, 0.0)
+        scheduler.swa_host.slots.clear()
+        again = scheduler.schedule()
+        assert not again.swa_host_plan.consumer_starts
+        assert not again.swa_host_plan.loads
+    else:
+        scheduler.finish_requests(["follow"], RequestStatus.FINISHED_ABORTED)
+    assert req.swa_restore_end == req.consumer_kv_start == 0
+    # Already dispatched metadata must not alias mutable scheduler state.
+    assert step.swa_host_plan.consumer_starts == {"follow": 512}
 
 
 def test_swa_host_mixed_batch(monkeypatch):
@@ -609,7 +671,8 @@ def test_host_window_on_synchronous_mla_load(monkeypatch, has_window):
 
 
 @pytest.mark.parametrize(
-    "slot", ["absent", "present", "evicted_before_admission", "short_chunk"]
+    "slot",
+    ["absent", "present", "evicted_before_admission", "cancel_pending", "short_chunk"],
 )
 def test_host_window_after_asynchronous_mla_load(monkeypatch, slot):
     scheduler = _host_scheduler(
@@ -633,7 +696,7 @@ def test_host_window_after_asynchronous_mla_load(monkeypatch, slot):
     scheduler.update_from_output(
         out, create_model_runner_output([], finished_recving={req.request_id})
     )
-    if slot == "evicted_before_admission":
+    if slot in ("evicted_before_admission", "cancel_pending"):
         with monkeypatch.context() as patch:
             patch.setattr(
                 scheduler.kv_cache_manager, "allocate_slots", lambda *a, **kw: None
@@ -641,11 +704,20 @@ def test_host_window_after_asynchronous_mla_load(monkeypatch, slot):
             out = scheduler.schedule()
             assert not out.num_scheduled_tokens
             assert req.num_computed_tokens == 384
+            assert req.swa_restore_end == 512
+        if slot == "cancel_pending":
+            # MockKVConnector only handles a single group on teardown.
+            monkeypatch.setattr(
+                scheduler, "_connector_finished", lambda r: (False, None)
+            )
+            scheduler.finish_requests([req.request_id], RequestStatus.FINISHED_ABORTED)
+            assert req.swa_restore_end == req.consumer_kv_start == 0
+            return
         host.slots.clear()
 
     out = scheduler.schedule()
     new = _new_req_data(out, req)
-    if slot == "present":
+    if slot in ("present", "short_chunk"):
         assert new.num_computed_tokens == 512
         assert new.replay_start == 0
         (copy,) = out.swa_host_plan.loads

@@ -286,7 +286,9 @@ class DeepseekV41ModelState(DefaultModelState):
                 max_local_reqs, dtype=torch.int32, device=device
             )
             self._consumer_groups: list[list[AttentionGroup]] | None = None
-            self._consumer_start = torch.zeros_like(self._replay_start)
+            # Shared by the target and DSpark, whose query graph runs in
+            # target request order, including incomplete prompt chunks.
+            self.consumer_kv_start = torch.zeros_like(self._replay_start)
             # The replay layers' and the first one's SWA attention groups.
             self._replay_attn_groups: (
                 tuple[list[list[AttentionGroup]], list[list[AttentionGroup]]] | None
@@ -466,18 +468,21 @@ class DeepseekV41ModelState(DefaultModelState):
         if self.decoder_replay_layers is not None:
             assert replay_start is not None
             layers = self.decoder_replay_layers
-            # A host load restores the first replay layer but not its consumers.
-            # Keep its bound separate from both encoder masking and slot padding.
+            # Producer KV includes the saved tail. Consumer KV starts
+            # at the restore boundary, across as many fragments as needed.
+            bounds = input_batch.consumer_kv_starts
             decoder_start = replay_start
-            loads = input_batch.swa_restore_ends
-            if loads:
-                starts = replay_start_np.copy()
-                for i, rid in enumerate(input_batch.req_ids[:num_reqs]):
-                    if rid in loads:
-                        starts[i] = loads[rid]
-                decoder_start = self._replay_start_staging.copy_to_gpu(
-                    starts, out=self._consumer_start[:num_reqs]
-                )
+            if bounds or envs.VLLM_SWA_HOST_SLOTS:
+                decoder_start = self.consumer_kv_start[:num_reqs]
+                if bounds:
+                    starts = replay_start_np.copy()
+                    for i, rid in enumerate(input_batch.req_ids[:num_reqs]):
+                        if rid in bounds:
+                            starts[i] = bounds[rid]
+                    self._replay_start_staging.copy_to_gpu(starts, out=decoder_start)
+                else:
+                    decoder_start.copy_(replay_start)
+                self.consumer_kv_start[num_reqs:].zero_()
             self._prepare_replay_batch(
                 input_batch,
                 cudagraph_mode,
@@ -488,17 +493,11 @@ class DeepseekV41ModelState(DefaultModelState):
                 replay_start,
                 decoder_start=decoder_start,
             )
-            # Exactly one full window need not trim. Small PIECEWISE graphs
-            # also run on the main batch. Use distinct SWA builders and stable
-            # buffers at both capture and runtime, even with no loads that step.
-            piecewise = (
-                cudagraph_mode == CUDAGraphMode.PIECEWISE
-                and envs.VLLM_SWA_HOST_SLOTS
-                and input_batch.num_tokens_after_padding >= layers.window
-            )
-            if layers.replay_batch is None and (loads or piecewise):
-                if not loads:
-                    decoder_start = self._consumer_start[:num_reqs].copy_(replay_start)
+            # A fragment may use a small PIECEWISE bucket or even a
+            # one-token FULL graph. Capture and replay must always bind the
+            # same distinct metadata buffers for the two sets of layers.
+            graph = cudagraph_mode != CUDAGraphMode.NONE and envs.VLLM_SWA_HOST_SLOTS
+            if layers.replay_batch is None and (bounds or graph):
                 if self._consumer_groups is None:
                     self._consumer_names = {
                         name

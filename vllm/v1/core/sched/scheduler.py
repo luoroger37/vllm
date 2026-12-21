@@ -1443,22 +1443,6 @@ class Scheduler(SchedulerInterface):
                         request, num_computed_tokens, num_new_tokens
                     )
 
-                    if (
-                        host_slot is not None
-                        and num_new_tokens < self.prefix_replay_tokens
-                    ):
-                        # The actual first chunk, after all caps, must fill the
-                        # consumer window. Fall back within the same budget.
-                        host_slot = None
-                        if did_prefix_cache_lookup:
-                            num_replay_tokens = self._mark_prefix_replay(
-                                request, num_computed_tokens, window_loaded=False
-                            )
-                            num_computed_tokens -= num_replay_tokens
-                        else:
-                            # Async completion already rewound the request.
-                            num_computed_tokens = request.num_computed_tokens
-
                     if num_new_tokens == 0:
                         # The request cannot be scheduled. Requeue it so it does
                         # not stall the requests behind it.
@@ -1914,6 +1898,7 @@ class Scheduler(SchedulerInterface):
         self._pending_encoder_input_ids.pop(request.request_id, None)
         self._inflight_prefills.discard(request)
         request.status = RequestStatus.PREEMPTED
+        request.swa_restore_end = request.consumer_kv_start = 0
         request.num_computed_tokens = 0
         if request.spec_token_ids:
             request.spec_token_ids = []
@@ -3155,6 +3140,7 @@ class Scheduler(SchedulerInterface):
         self, request: Request, delay_free_blocks: bool = False
     ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
         assert request.is_finished()
+        request.swa_restore_end = request.consumer_kv_start = 0
 
         if self.aux_output_connector is not None:
             self.aux_output_connector.request_finished(request)

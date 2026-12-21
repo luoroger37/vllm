@@ -28,6 +28,7 @@ from typing import Any
 import numpy as np
 import torch
 
+from vllm import envs
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.logger import init_logger
@@ -156,14 +157,30 @@ class DSparkSpeculator(DFlashSpeculator):
             and self.vllm_config.cache_config.swa_bounded_replay
         ):
             self.context_window = windows[0]
+            if envs.VLLM_SWA_HOST_SLOTS:
+                from vllm.models.deepseek_v41.nvidia.model_state import (
+                    DeepseekV41ModelState,
+                )
+                from vllm.v1.attention.backends.mla.sparse_swa import (
+                    DeepseekSparseSWAMetadataBuilder,
+                )
+
+                assert isinstance(model_state, DeepseekV41ModelState)
+                # DFlash also builds non-causal query blocks for unfinished
+                # prompts. FULL graphs capture this pointer, not its values.
+                for gid in self.draft_kv_cache_group_ids:
+                    for group in self.attn_groups[gid]:
+                        builder = group.get_metadata_builder()
+                        assert isinstance(builder, DeepseekSparseSWAMetadataBuilder)
+                        builder.draft_kv_start = model_state.consumer_kv_start
         # Rows of each request's trailing window (see _context_rows).
         self._context_row_pool = UvaBufferPool(self.max_num_tokens, torch.int64)
 
     def _context_rows(self, input_batch: InputBatch) -> torch.Tensor | None:
         """Target rows whose draft context KV can still be read, or None for all.
 
-        Host snapshots exclude draft layers. On a restore the first
-        chunk already supplies at least one complete context window.
+        Write each fragment's context. Draft attention independently
+        masks missing rows before a producer-only restore.
         """
         window = self.context_window
         if window is None or input_batch.num_reqs == 0:

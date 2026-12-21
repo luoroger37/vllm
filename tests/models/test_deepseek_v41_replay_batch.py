@@ -699,7 +699,7 @@ def test_host_window_does_not_widen_consumers(state, r):
     state._replay_start_np[1] = 384
     q = [128, 128 + r, 384 + r]
     b = _input_batch(q, [640, 512 + r, 384 + r], [True] * 3)
-    b.swa_restore_ends = {b.req_ids[0]: 512}
+    b.consumer_kv_starts = {b.req_ids[0]: 512}
     replay, build = _prepare(state, b, CUDAGraphMode.NONE)
     assert replay is not None
     expected = _slot_mappings(sum(q))
@@ -737,7 +737,7 @@ def test_host_restore_keeps_distinct_bounds_on_small_graph(state, suffix, monkey
     )
     ptr = None
     for loads in (None, {b.req_ids[0]: 512}, None):
-        b.swa_restore_ends = loads
+        b.consumer_kv_starts = loads
         meta = state.prepare_attn(
             b,
             CUDAGraphMode.PIECEWISE,
@@ -758,10 +758,90 @@ def test_host_restore_keeps_distinct_bounds_on_small_graph(state, suffix, monkey
         ptr = consumer.replay_start.data_ptr()
 
 
+@pytest.mark.parametrize("size", [1, 16, 32, 64, 127, 128])
+def test_host_fragment_graph_buffer_reuse(state, monkeypatch, size):
+    monkeypatch.setenv("VLLM_SWA_HOST_SLOTS", "32")
+    layers = state.decoder_replay_layers
+    layers.metadata_prefixes.update({"swa", "swa_first"})
+    layers.trim_threshold = 1024
+    mode = CUDAGraphMode.FULL if size == 1 else CUDAGraphMode.PIECEWISE
+    for start in (0, 512, 512, 0):
+        b = _input_batch([size], [512 + size], [True])
+        b.consumer_kv_starts = {b.req_ids[0]: start} if start else None
+        _prepare(state, b, mode)
+        main, consumer = state.builds[-2:]
+        assert main.replay_start.tolist() == [0]
+        assert consumer.replay_start.tolist() == [start]
+        assert consumer.replay_start.data_ptr() == state.consumer_kv_start.data_ptr()
+        assert not state.consumer_kv_start[1:].any()
+
+
+def test_draft_fragment_graph_reads_only_available_positions():
+    from vllm.v1.attention.backends.mla.compressor_utils import (
+        get_dspark_swa_index_width,
+    )
+    from vllm.v1.attention.backends.mla.sparse_swa import (
+        _COMPUTE_DSPARK_NONCAUSAL_SWA_INDICES_KERNEL as indices,
+    )
+
+    # Two unfinished prefills and one normal request. Replay the same
+    # graph with changing positions and then clear the restored boundary.
+    def ints(values):
+        return torch.tensor(values, dtype=torch.int32, device=DEVICE)
+
+    starts = ints([0, 0, 0])
+    lens = ints([0] * 15)
+    width = get_dspark_swa_index_width(128, 5)
+    slots = torch.empty((15, 1, width), dtype=torch.int32, device=DEVICE)
+    query = ints([0, 5, 10, 15])
+    seq = ints([533, 805, 517])
+    req = ints([0] * 5 + [1] * 5 + [2] * 5)
+    valid = torch.ones(15, dtype=torch.bool, device=DEVICE)
+    blocks = ints(list(range(1, 34))).repeat(3, 1)
+
+    def launch():
+        indices(
+            slots,
+            lens,
+            128,
+            width,
+            query,
+            seq,
+            req,
+            valid,
+            blocks,
+            32,
+            starts,
+            num_tokens=15,
+            token_offset=0,
+        )
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        launch()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        launch()
+    for size in (1, 16, 32, 48, 64, 96, 127, 128, 129, 192, 256, 0):
+        starts.copy_(ints([512, 768, 0] if size else [0, 0, 0]))
+        seq.copy_(ints([517 + size, 773 + size, 517]))
+        graph.replay()
+        for i, (end, bound) in enumerate(zip(seq.tolist(), starts.tolist())):
+            begin = max(end - 5 - 128, bound)
+            want = list(range(begin + 32, end + 32))
+            assert lens[5 * i : 5 * i + 5].tolist() == [len(want)] * 5
+            assert (
+                slots[5 * i : 5 * i + 5, 0].tolist()
+                == [want + [-1] * (width - len(want))] * 5
+            )
+
+
 def test_exact_host_window_untrimmed_eager(state):
     state.decoder_replay_layers.metadata_prefixes.update({"swa", "swa_first"})
     b = _input_batch([128], [640], [True])
-    b.swa_restore_ends = {b.req_ids[0]: 512}
+    b.consumer_kv_starts = {b.req_ids[0]: 512}
     replay, _ = _prepare(state, b, CUDAGraphMode.NONE)
     assert replay is None
     main, consumer = state.builds

@@ -113,6 +113,7 @@ def _swa_old_ops(c, b):
             *common,
             c["block_table"],
             c["block_size"],
+            torch.zeros_like(c["replay_start"]),
             num_tokens=n,
             token_offset=0,
         )
