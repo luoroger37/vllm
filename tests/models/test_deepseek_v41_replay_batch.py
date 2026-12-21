@@ -693,45 +693,26 @@ def test_mixed_graph_rejects_sharded_workers(state, monkeypatch, parallel_field)
         DeepseekV41ModelState(cfg, state.model, None, DEVICE)
 
 
-def test_host_window_and_bounded_replay_same_prefill_batch(state):
-    """Two hits at 512. Only the row that missed its local window replays."""
-    state._replay_start_np[1] = 512 - WINDOW
-    b = _input_batch([32, WINDOW + 32], [544, 544], [True, True])
-    replay, build = _prepare(state, b, CUDAGraphMode.NONE)
-    assert replay is not None
-    expected = _slot_mappings(64 + WINDOW)
-    expected[1, 32 : 32 + WINDOW] = -1
-    assert torch.equal(state.builds[0].slot_mappings, expected)
-    assert state.builds[0].replay_start.tolist() == [0, 384]
-    rows = [*range(32), *range(64, 64 + WINDOW)]
-    assert build.batch.query_start_loc.tolist() == [0, 32, 32 + WINDOW]
-    assert torch.equal(build.slot_mappings, expected[:, rows])
-    assert torch.equal(build.batch.positions, b.positions[rows])
-    assert build.replay_start.tolist() == [0, 416]
-    assert state.builds[-1].replay_start.tolist() == [0, 384]
-
-
-@pytest.mark.parametrize("r", [1, 17, 31, 32, 33, 63])
-def test_host_window_widens_only_trimmed_rows(state, r):
-    """One restored suffix, one 128-token replay and one cold unaligned prompt."""
+@pytest.mark.parametrize("r", [0, 1, 17, 31, 32, 33, 63])
+def test_host_window_does_not_widen_consumers(state, r):
+    """Restored at 512, replay at 384, and a cold nonaligned prompt."""
     state._replay_start_np[1] = 384
-    q = [r, 128 + r, 384 + r]
-    ends = [512 + r, 512 + r, 384 + r]
-    b = _input_batch(q, ends, [True] * 3)
-    b.swa_snapshot_prompt_lens = np.array(ends, dtype=np.int32)
+    q = [128, 128 + r, 384 + r]
+    b = _input_batch(q, [640, 512 + r, 384 + r], [True] * 3)
+    b.swa_restore_ends = {b.req_ids[0]: 512}
     replay, build = _prepare(state, b, CUDAGraphMode.NONE)
     assert replay is not None
     expected = _slot_mappings(sum(q))
-    expected[1, r : r + 128] = -1
+    expected[1, 128:256] = -1
     assert torch.equal(state.builds[0].slot_mappings, expected)
-    rows = [*range(128 + 2 * r), *range(sum(q) - 128 - r, sum(q))]
-    assert build.batch.query_start_loc.tolist() == [0, r, 128 + 2 * r, 256 + 3 * r]
+    assert state.builds[0].replay_start.tolist() == [0, 384, 0]
+    rows = [*range(128), *range(128 + r, 256 + r), *range(sum(q) - 128, sum(q))]
+    assert build.batch.query_start_loc.tolist() == [0, 128, 256, 384]
     assert torch.equal(build.slot_mappings, expected[:, rows])
     assert torch.equal(build.batch.positions, b.positions[rows])
-    assert build.replay_start.tolist() == [0, 384, 256]
+    assert build.replay_start.tolist() == [512, 384 + r, 256 + r]
+    assert state.builds[-1].replay_start.tolist() == [0, 384, 0]
 
-    # SWA groups 0..2 also contain the draft layers. Their rows must
-    # cover the same snapshot as the target, including the oldest r.
     from vllm.v1.worker.gpu.spec_decode.dspark.speculator import DSparkSpeculator
 
     draft = SimpleNamespace(
@@ -739,6 +720,50 @@ def test_host_window_widens_only_trimmed_rows(state, r):
         _context_row_pool=SimpleNamespace(copy_to_uva=torch.as_tensor),
     )
     assert DSparkSpeculator._context_rows(draft, b).tolist() == rows
-    b.swa_snapshot_prompt_lens = None
-    legacy = [*range(r), *range(2 * r, 128 + 2 * r), *range(sum(q) - 128, sum(q))]
-    assert DSparkSpeculator._context_rows(draft, b).tolist() == legacy
+
+
+@pytest.mark.parametrize("suffix", [128, 129, 192, 256])
+def test_host_restore_keeps_distinct_bounds_on_small_graph(state, suffix, monkeypatch):
+    monkeypatch.setenv("VLLM_SWA_HOST_SLOTS", "32")
+    layers = state.decoder_replay_layers
+    layers.trim_threshold = 1024
+    layers.metadata_prefixes.update({"swa", "swa_first"})
+    state._replay_start_np[1] = 384
+    b = _input_batch(
+        [suffix, 160, 130],
+        [512 + suffix, 544, 130],
+        [True] * 3,
+        num_tokens_after_padding=576,
+    )
+    ptr = None
+    for loads in (None, {b.req_ids[0]: 512}, None):
+        b.swa_restore_ends = loads
+        meta = state.prepare_attn(
+            b,
+            CUDAGraphMode.PIECEWISE,
+            BLOCK_TABLES,
+            _slot_mappings(b.num_tokens_after_padding),
+            [],
+            GROUPS,
+        )
+        assert layers.replay_batch is None
+        main, consumer = state.builds[-2:]
+        assert meta["swa_first"] is main.attn_metadata
+        assert meta["swa"] is consumer.attn_metadata
+        assert main.replay_start.tolist() == [0, 384, 0]
+        assert consumer.replay_start.tolist() == [512 if loads else 0, 384, 0]
+        assert consumer.replay_start.data_ptr() != main.replay_start.data_ptr()
+        if ptr is not None:
+            assert ptr == consumer.replay_start.data_ptr()
+        ptr = consumer.replay_start.data_ptr()
+
+
+def test_exact_host_window_untrimmed_eager(state):
+    state.decoder_replay_layers.metadata_prefixes.update({"swa", "swa_first"})
+    b = _input_batch([128], [640], [True])
+    b.swa_restore_ends = {b.req_ids[0]: 512}
+    replay, _ = _prepare(state, b, CUDAGraphMode.NONE)
+    assert replay is None
+    main, consumer = state.builds
+    assert main.replay_start.tolist() == [0]
+    assert consumer.replay_start.tolist() == [512]

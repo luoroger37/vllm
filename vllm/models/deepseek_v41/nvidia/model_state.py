@@ -9,6 +9,7 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 
+from vllm import envs
 from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.distributed.parallel_state import get_dp_group, get_pcp_group, get_pp_group
@@ -25,7 +26,6 @@ from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadataBuilder
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.core.sched.output import NewRequestData
-from vllm.v1.core.swa_host import replay_window
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.dp_utils import should_skip_dp_coordination
 from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
@@ -139,7 +139,6 @@ def _gather_replay_batch_kernel(
     # A trimmed request holds no replay-layer window KV below its kept rows.
     kv_start = tl.load(replay_start_ptr + req)
     if kept_end - kept_begin < end - begin:
-        # Keep the expanded local tail visible to every replay layer.
         # A PCP slice may hold fewer rows than the global replay window.
         span = tl.maximum(window, kept_end - kept_begin)
         kv_start = tl.maximum(kv_start, tl.load(seq_lens_ptr + req) - span)
@@ -286,6 +285,8 @@ class DeepseekV41ModelState(DefaultModelState):
             self._kept_kv_start = torch.zeros(
                 max_local_reqs, dtype=torch.int32, device=device
             )
+            self._consumer_groups: list[list[AttentionGroup]] | None = None
+            self._consumer_start = torch.zeros_like(self._replay_start)
             # The replay layers' and the first one's SWA attention groups.
             self._replay_attn_groups: (
                 tuple[list[list[AttentionGroup]], list[list[AttentionGroup]]] | None
@@ -464,6 +465,19 @@ class DeepseekV41ModelState(DefaultModelState):
         )
         if self.decoder_replay_layers is not None:
             assert replay_start is not None
+            layers = self.decoder_replay_layers
+            # A host load restores the first replay layer but not its consumers.
+            # Keep its bound separate from both encoder masking and slot padding.
+            decoder_start = replay_start
+            loads = input_batch.swa_restore_ends
+            if loads:
+                starts = replay_start_np.copy()
+                for i, rid in enumerate(input_batch.req_ids[:num_reqs]):
+                    if rid in loads:
+                        starts[i] = loads[rid]
+                decoder_start = self._replay_start_staging.copy_to_gpu(
+                    starts, out=self._consumer_start[:num_reqs]
+                )
             self._prepare_replay_batch(
                 input_batch,
                 cudagraph_mode,
@@ -472,7 +486,44 @@ class DeepseekV41ModelState(DefaultModelState):
                 attn_groups,
                 kv_cache_config,
                 replay_start,
+                decoder_start=decoder_start,
             )
+            # Exactly one full window need not trim. Small PIECEWISE graphs
+            # also run on the main batch. Use distinct SWA builders and stable
+            # buffers at both capture and runtime, even with no loads that step.
+            piecewise = (
+                cudagraph_mode == CUDAGraphMode.PIECEWISE
+                and envs.VLLM_SWA_HOST_SLOTS
+                and input_batch.num_tokens_after_padding >= layers.window
+            )
+            if layers.replay_batch is None and (loads or piecewise):
+                if not loads:
+                    decoder_start = self._consumer_start[:num_reqs].copy_(replay_start)
+                if self._consumer_groups is None:
+                    self._consumer_names = {
+                        name
+                        for group in kv_cache_config.kv_cache_groups
+                        if group.kv_cache_spec.prefix_replay_tokens
+                        for name in group.layer_names
+                        if name in layers.metadata_prefixes
+                        and name != layers.first_swa_prefix
+                    }
+                    self._consumer_groups = self._copy_attn_groups(
+                        attn_groups, self._consumer_names
+                    )
+                consumers = super().prepare_attn(
+                    input_batch,
+                    cudagraph_mode,
+                    block_tables,
+                    slot_mappings,
+                    self._consumer_groups,
+                    kv_cache_config,
+                    for_capture=for_capture,
+                    ubatch_idx=ubatch_idx,
+                    model_specific_attn_metadata=ReplayAttnMetadata(decoder_start),
+                )
+                for name in self._consumer_names:
+                    attn_metadata[name] = consumers[name]
         return attn_metadata
 
     def _upload_replay_start(self, values: np.ndarray, num_reqs: int) -> torch.Tensor:
@@ -540,6 +591,8 @@ class DeepseekV41ModelState(DefaultModelState):
         kv_cache_config: KVCacheConfig,
         replay_start: torch.Tensor,
         capture_desc: BatchExecutionDescriptor | None = None,
+        *,
+        decoder_start: torch.Tensor | None = None,
     ) -> None:
         """Set the replay layers' batch for this forward, or none. Eager steps trim;
         captures and PIECEWISE graphs at the trim threshold or above break out to a
@@ -582,11 +635,9 @@ class DeepseekV41ModelState(DefaultModelState):
                 force_replay_batch or num_padded < input_batch.num_tokens_after_padding
             )
         else:
-            # Cover [floor64(end) - W, end) on every prefill chunk.
-            # The next chunk may contribute fewer than W rows. The copy
-            # uses only the four complete pages ending at floor64(end).
-            span = replay_window(layers.window, input_batch)
-            kept_lens = np.where(keeps_rows, query_lens, np.minimum(query_lens, span))
+            kept_lens = np.where(
+                keeps_rows, query_lens, np.minimum(query_lens, layers.window)
+            )
             # Idle DP batches have stale request slots and no context; keep one row.
             is_dummy = not input_batch.is_prefilling_np[:num_reqs].any() and bool(
                 (seq_lens == query_lens).all()
@@ -632,7 +683,7 @@ class DeepseekV41ModelState(DefaultModelState):
         if not needs_replay_batch:
             return
 
-        kept_replay_start = replay_start
+        kept_replay_start = replay_start if decoder_start is None else decoder_start
         if kv_start is not None:
             kept_replay_start = torch.maximum(
                 replay_start, self._pcp_replay_start.copy_to_gpu(kv_start)

@@ -835,7 +835,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if slots := envs.VLLM_SWA_HOST_SLOTS:
             from vllm.v1.worker.gpu.swa_host import SwaHostPool
 
-            self.swa_host = SwaHostPool(slots, self.kv_cache_config, kv_caches_dict)
+            self.swa_host = SwaHostPool(
+                slots,
+                self.kv_cache_config,
+                kv_caches_dict,
+                getattr(self.model_state, "decoder_replay_layers", None),
+                self.speculator,
+            )
         if is_profiling:
             self.kv_connector = NO_OP_KV_CONNECTOR
         else:
@@ -1648,9 +1654,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             has_structured_output_reqs=scheduler_output.has_structured_output_requests,
             prompt_lens=prompt_lens,
             fast_prefill=fast_prefill,
-            swa_snapshot_prompt_lens=(
-                self.req_states.prompt_len.np[idx_mapping_np]
-                if self.swa_host is not None and batch_req_state.has_prefill
+            swa_restore_ends=(
+                {item.req_id: item.end for item in scheduler_output.swa_host_plan.loads}
+                if scheduler_output.swa_host_plan
+                and scheduler_output.swa_host_plan.loads
                 else None
             ),
             max_query_len=(

@@ -3,6 +3,7 @@
 """Private, bounded pinned memory for exact DSv4.1 SWA tails."""
 
 from collections.abc import Collection
+from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
@@ -10,17 +11,39 @@ import torch
 from vllm import _custom_ops as ops
 from vllm.v1.core.swa_host import GROUPS, PAGE, WINDOW, WindowCopy, WindowPlan
 from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
+
+if TYPE_CHECKING:
+    from vllm.models.deepseek_v41.decoder_replay_layers import DecoderReplayLayers
+    from vllm.v1.worker.gpu.spec_decode.speculator import BaseSpeculator
 
 
 class SwaHostPool:
     def __init__(
-        self, capacity: int, config: KVCacheConfig, caches: dict[str, torch.Tensor]
+        self,
+        capacity: int,
+        config: KVCacheConfig,
+        caches: dict[str, torch.Tensor],
+        layers: "DecoderReplayLayers | None",
+        speculator: "BaseSpeculator | None",
     ):
+        if layers is None or layers.write_batch_kv is None or layers.window != WINDOW:
+            raise ValueError("Host SWA requires full-row KV at the decoder boundary")
+        excluded = layers.metadata_prefixes - {layers.first_swa_prefix}
+        if speculator is not None:
+            if (
+                not isinstance(speculator, DraftModelSpeculator)
+                or getattr(speculator, "context_window", None) != WINDOW
+            ):
+                raise ValueError("Host SWA requires a matching bounded draft window")
+            excluded.update(speculator.draft_attn_layer_names)
         # Use actual layer views: BLHNC interleaves layers, and the backing
         # allocation is shared with other groups. Never copy a whole stride.
         bases, strides, sizes, indices = [], [], [], []
         for i, group in enumerate(config.kv_cache_groups[:GROUPS]):
             for name in group.layer_names:
+                if name in excluded:
+                    continue
                 view = caches[name]
                 assert view.size(0) == config.num_blocks and view[0].is_contiguous()
                 bases.append(view.data_ptr())

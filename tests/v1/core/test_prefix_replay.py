@@ -399,7 +399,7 @@ def _host_scheduler(
         block_size=64,
         enable_prefix_caching=True,
         use_kv_connector=connector,
-        long_prefill_token_threshold=chunk,
+        max_num_batched_tokens=chunk or 8192,
     )
     config = base.vllm_config
     monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "1")
@@ -414,20 +414,46 @@ def _host_scheduler(
     )
 
 
+@pytest.mark.parametrize("suffix", [1, 32, 64, 127, 128, 129, 192, 256])
+@pytest.mark.parametrize("chunk", [0, 64, 128])
+def test_host_needs_a_full_first_window(monkeypatch, suffix, chunk):
+    scheduler = _host_scheduler(monkeypatch, 1, chunk=chunk)
+    (seed,) = create_requests(1, num_tokens=512, block_size=32, max_tokens=1)
+    scheduler.add_request(seed)
+    while seed.num_computed_tokens < seed.num_prompt_tokens:
+        step = scheduler.schedule()
+        assert step.num_scheduled_tokens
+        scheduler.update_from_output(step, _step_output(step, [seed]))
+    (follow,) = create_requests(
+        1, num_tokens=512 + suffix, block_size=32, req_ids=["follow"]
+    )
+    scheduler.add_request(follow)
+    step = scheduler.schedule()
+    row = _new_req_data(step, follow)
+    fast = suffix >= 128 and chunk != 64
+    assert (row.num_computed_tokens, row.replay_start) == (
+        (512, 0) if fast else (384, 384)
+    )
+    assert [copy.end for copy in step.swa_host_plan.loads] == ([512] if fast else [])
+    assert step.num_scheduled_tokens["follow"] == min(
+        chunk or 8192, suffix + (0 if fast else 128)
+    )
+
+
 def test_swa_host_mixed_batch(monkeypatch):
     scheduler = _host_scheduler(monkeypatch, 1)
     # Both prefixes remain in GPU MLA. Only the second SWA slot survives.
     first = create_requests(2, num_tokens=512, block_size=32, max_tokens=1)
     for r in first:
         _prefill(scheduler, r)
-    for r in create_requests(2, num_tokens=576, block_size=32, req_ids=["x", "y"]):
+    for r in create_requests(2, num_tokens=640, block_size=32, req_ids=["x", "y"]):
         scheduler.add_request(r)
     out = scheduler.schedule()
     rows = {r.req_id: r for r in out.scheduled_new_reqs}
     assert rows["x"].num_computed_tokens == rows["x"].replay_start == 384
     assert rows["y"].num_computed_tokens == 512
     assert rows["y"].replay_start == 0
-    assert out.num_scheduled_tokens == {"x": 192, "y": 64}
+    assert out.num_scheduled_tokens == {"x": 256, "y": 128}
     assert out.swa_host_plan is not None
     (load,) = out.swa_host_plan.loads
     assert (load.req_id, load.end, load.slot) == ("y", 512, 0)
@@ -438,17 +464,19 @@ def test_swa_host_mixed_batch(monkeypatch):
 
 
 def test_swa_host_lru_reset(monkeypatch):
-    scheduler = _host_scheduler(monkeypatch, 2)
+    scheduler = _host_scheduler(monkeypatch, 3)
     warm = create_requests(3, num_tokens=512, block_size=32, max_tokens=1)
     for r in warm[:2]:
         _prefill(scheduler, r)
     turns = create_requests(
-        3, num_tokens=513, block_size=32, max_tokens=1, req_ids=["x", "y", "z"]
+        3, num_tokens=640, block_size=32, max_tokens=1, req_ids=["x", "y", "z"]
     )
     scheduler.add_request(turns[0])
     out = scheduler.schedule()
-    assert out.num_scheduled_tokens == {"x": 1}
+    assert out.num_scheduled_tokens == {"x": 128}
     scheduler.update_from_output(out, _step_output(out, [turns[0]]))
+    # The new 640 boundary occupies the third slot. Inserting z must
+    # evict y, not the 512 boundary just used by x.
     _prefill(scheduler, warm[2])
     pool = scheduler.swa_host
     assert pool is not None
@@ -457,36 +485,6 @@ def test_swa_host_lru_reset(monkeypatch):
     assert pool.lookup(turns[0], 256) is None
     assert scheduler.reset_prefix_cache()
     assert not pool.slots
-
-
-@pytest.mark.parametrize("remainder", range(64))
-def test_swa_snapshot_window_targets_final_prompt_boundary(remainder):
-    from types import SimpleNamespace
-
-    import numpy as np
-
-    from vllm.v1.core.swa_host import replay_window
-
-    boundary = 8192
-    prompt = boundary + remainder
-    split = remainder // 2
-    batch = SimpleNamespace(
-        num_reqs=5,
-        swa_snapshot_prompt_lens=np.full(5, prompt),
-        seq_lens_cpu_upper_bound=torch.tensor(
-            [4097, boundary + split, prompt, prompt + 1, prompt + 16]
-        ),
-        is_prefilling_np=np.array([True, True, True, False, True]),
-    )
-    assert replay_window(128, batch).tolist() == [
-        128,
-        128 + split,
-        128 + remainder,
-        128,
-        128,
-    ]
-    batch.swa_snapshot_prompt_lens = None
-    assert replay_window(128, batch) == 128
 
 
 @pytest.mark.parametrize("remainder", range(1, 64))
@@ -553,7 +551,15 @@ def test_swa_host_copy_before_slot_reuse():
         0, 256, (8, config.num_blocks, 2, 32, 128), device="cuda", dtype=torch.uint8
     )
     caches = {f"swa_{i}": b[:, 0] for i, b in enumerate(buffers)}
-    pool = SwaHostPool(1, config, caches)
+    from vllm.models.deepseek_v41.decoder_replay_layers import DecoderReplayLayers
+
+    def unused(*args):
+        raise AssertionError("No model execution during page copies")
+
+    layers = DecoderReplayLayers(128, unused, unused, {"swa_7", "consumer"}, "swa_7")
+    config.kv_cache_groups[7].layer_names.append("consumer")
+    caches["consumer"] = buffers[7, :, 1]
+    pool = SwaHostPool(1, config, caches, layers, None)
     assert pool.host.is_pinned()
     assert pool.host.numel() == 8 * 4 * 32 * 128
 
@@ -586,7 +592,7 @@ def test_host_window_on_synchronous_mla_load(monkeypatch, has_window):
         monkeypatch, 1, MockKVConfig(matched_tokens=512, is_async=False)
     )
     scheduler.connector.get_loaded_kv_cache_group_ids = lambda request: (8,)
-    (req,) = create_requests(1, num_tokens=576, block_size=32)
+    (req,) = create_requests(1, num_tokens=640, block_size=32)
     host = scheduler.swa_host
     assert host is not None
     if has_window:
@@ -602,13 +608,18 @@ def test_host_window_on_synchronous_mla_load(monkeypatch, has_window):
     assert [x.end for x in out.swa_host_plan.loads] == ([512] if has_window else [])
 
 
-@pytest.mark.parametrize("slot", ["absent", "present", "evicted_before_admission"])
+@pytest.mark.parametrize(
+    "slot", ["absent", "present", "evicted_before_admission", "short_chunk"]
+)
 def test_host_window_after_asynchronous_mla_load(monkeypatch, slot):
     scheduler = _host_scheduler(
-        monkeypatch, 1, MockKVConfig(matched_tokens=512, is_async=True)
+        monkeypatch,
+        1,
+        MockKVConfig(matched_tokens=512, is_async=True),
+        chunk=64 if slot == "short_chunk" else 0,
     )
     scheduler.connector.get_loaded_kv_cache_group_ids = lambda request: (8,)
-    (req,) = create_requests(1, num_tokens=576, block_size=32)
+    (req,) = create_requests(1, num_tokens=640, block_size=32)
     host = scheduler.swa_host
     assert host is not None
     if slot != "absent":
@@ -644,6 +655,8 @@ def test_host_window_after_asynchronous_mla_load(monkeypatch, slot):
         assert new.num_computed_tokens == new.replay_start == 384
         assert not out.swa_host_plan.loads
     assert req.swa_restore_end == 0
+    if slot == "short_chunk":
+        assert out.num_scheduled_tokens[req.request_id] == 64
 
 
 def test_host_window_refuses_full_hit(monkeypatch):

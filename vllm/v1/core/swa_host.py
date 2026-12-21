@@ -6,12 +6,9 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-import numpy as np
-
 if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheManager
     from vllm.v1.request import Request
-    from vllm.v1.worker.gpu.input_batch import InputBatch
 
 # Window copies are scheduled only for complete DSv4.1 MLA boundaries.
 GROUPS = 8
@@ -19,17 +16,6 @@ PAGE = 32
 WINDOW = 128
 ALIGN = 64
 Key = tuple[int, bytes]
-
-
-def replay_window(window: int, batch: "InputBatch") -> int | np.ndarray:
-    """Keep rows for the final full MLA boundary in each prompt."""
-    prompts = batch.swa_snapshot_prompt_lens
-    if prompts is None:
-        return window
-    ends = batch.seq_lens_cpu_upper_bound[: batch.num_reqs].numpy()
-    anchors = prompts - prompts % ALIGN
-    saves_tail = batch.is_prefilling_np[: batch.num_reqs] & (ends <= prompts)
-    return window + np.where(saves_tail, np.maximum(ends - anchors, 0), 0)
 
 
 @dataclass(slots=True)
@@ -66,8 +52,9 @@ class SwaHostIndex:
         return end, request.block_hashes[end // self.hash_size - 1]
 
     def lookup(self, request: "Request", end: int) -> int | None:
-        # A full hit still needs logits. Let native replay supply the final row.
-        if end >= request.num_tokens:
+        # Only the producers are restored. The suffix has to supply an
+        # entire window for both the decoder and the draft before decode.
+        if request.num_tokens - end < WINDOW:
             return None
         key = self.key(request, end)
         return self.slots.get(key) if key is not None else None

@@ -1443,6 +1443,22 @@ class Scheduler(SchedulerInterface):
                         request, num_computed_tokens, num_new_tokens
                     )
 
+                    if (
+                        host_slot is not None
+                        and num_new_tokens < self.prefix_replay_tokens
+                    ):
+                        # The actual first chunk, after all caps, must fill the
+                        # consumer window. Fall back within the same budget.
+                        host_slot = None
+                        if did_prefix_cache_lookup:
+                            num_replay_tokens = self._mark_prefix_replay(
+                                request, num_computed_tokens, window_loaded=False
+                            )
+                            num_computed_tokens -= num_replay_tokens
+                        else:
+                            # Async completion already rewound the request.
+                            num_computed_tokens = request.num_computed_tokens
+
                     if num_new_tokens == 0:
                         # The request cannot be scheduled. Requeue it so it does
                         # not stall the requests behind it.
