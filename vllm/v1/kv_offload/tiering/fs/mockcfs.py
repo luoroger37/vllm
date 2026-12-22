@@ -26,7 +26,7 @@ from vllm.v1.kv_offload.tiering.fs.manager import (
     FileSystemTierManager,
     FsAsyncLookupManager,
 )
-from vllm.v1.kv_offload.tiering.l3 import SAMPLE, L3Request
+from vllm.v1.kv_offload.tiering.l3 import SAMPLE, L3Request, stored_event
 
 logger = init_logger(__name__)
 
@@ -53,20 +53,21 @@ class MockLookup(FsAsyncLookupManager):
     def batch_lookup(
         self, keys: list[OffloadKey], req_context: ReqContext
     ) -> Iterable[bool]:
-        if l3 := req_context.get_state(L3Request):
-            l3.probes += len(keys)
         tier = self._tier
         assert isinstance(tier, MockCFSTierManager)
         if tier.http is None:
-            return super().batch_lookup(keys, req_context)
-        paths = [tier.relative(tier.file_mapper.get_file_name(key)) for key in keys]
-        hits = tier.http.post("/exists", json=paths).raise_for_status().json()
-        if (
-            not isinstance(hits, list)
-            or len(hits) != len(paths)
-            or any(type(hit) is not bool for hit in hits)
-        ):
-            raise ValueError("invalid MockCFS lookup response")
+            hits = list(super().batch_lookup(keys, req_context))
+        else:
+            paths = [tier.relative(tier.file_mapper.get_file_name(key)) for key in keys]
+            hits = tier.http.post("/exists", json=paths).raise_for_status().json()
+            if (
+                not isinstance(hits, list)
+                or len(hits) != len(paths)
+                or any(type(hit) is not bool for hit in hits)
+            ):
+                raise ValueError("invalid MockCFS lookup response")
+        if l3 := req_context.get_state(L3Request):
+            l3.record_probe(hits)
         return hits
 
 
@@ -313,31 +314,16 @@ class MockCFSTierManager(FileSystemTierManager):
             l3 = ctx.get_state(L3Request)
             missing = job.job_id in self.missing
             self.missing.discard(job.job_id)
-            if l3 and job.is_promotion and not result.success:
-                kept = len(result.successful_keys or ())
-                end = l3.position(ctx, list(job.keys)[kept])
-                sample = l3.truncate(end)
-                if missing and sample is not None and self.pub is not None:
-                    self._publish(
-                        {
-                            **self.domain,
-                            "type": "L3_PRUNE_FROM",
-                            "broken_coarse_seq_hash": sample,
-                            "ts_ms": time.time_ns() // 1_000_000,
-                        }
-                    )
-                    logger.info(
-                        "L3_PRUNE_FROM req=%s hash=%d end=%d kept=%d hint=%d",
-                        ctx.req_id,
-                        sample,
-                        end,
-                        kept,
-                        l3.hint,
-                    )
-            elif l3 and job.is_promotion:
-                # These pages are already durable. Advance the prefix without
-                # advertising them again, so later writes can extend it.
-                l3.stored(ctx, job.keys, self.strides)
+            if l3 and job.is_promotion:
+                l3.finish_load(
+                    ctx,
+                    job.keys,
+                    result,
+                    self.strides,
+                    missing,
+                    self.domain,
+                    self._publish if self.pub is not None else None,
+                )
             elif (
                 l3
                 and result.success
@@ -362,14 +348,7 @@ class MockCFSTierManager(FileSystemTierManager):
                         l3.decode,
                         delta,
                     )
-                    self._publish(
-                        {
-                            **self.domain,
-                            "type": "L3_STORED",
-                            "coarse_seq_hashes": delta,
-                            "ts_ms": time.time_ns() // 1_000_000,
-                        }
-                    )
+                    self._publish(stored_event(self.domain, delta))
                     logger.info(
                         "L3_STORED req=%s delta=%d through=%d",
                         ctx.req_id,

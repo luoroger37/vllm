@@ -6062,3 +6062,18 @@ def test_cancelled_store_releases_tier_buffers_without_cascade(monkeypatch):
         assert not connector._block_id_to_pending_jobs
     finally:
         scheduler.shutdown()
+
+
+@pytest.mark.parametrize("decode", [False, True])
+def test_indexed_eic_attaches_read_repair_only_on_prefill(decode):
+    from vllm.v1.kv_offload.tiering.l3 import L3Request
+
+    scheduler = _make_partial_tail_scheduler()
+    scheduler._eic_l3_page = 64
+    _make_partial_tail_request(
+        scheduler, {"do_remote_prefill": decode, "l3_hit_hint": 0}
+    )
+    state = scheduler._req_status["req"].req_context.get_state(L3Request)
+    assert (state is None) == decode
+    if not decode:
+        assert state.repair_eligible and not state.probe_hit

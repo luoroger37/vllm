@@ -1,11 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 """Dynamo sequence samples and request-local promotion state."""
 
-from collections.abc import Iterable, Sequence
+import time
+from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass, field
 from struct import pack
 
+from vllm.logger import init_logger
 from vllm.v1.kv_offload.base import OffloadKey, ReqContext, get_offload_group_idx
+from vllm.v1.kv_offload.tiering.base import JobResult
+
+logger = init_logger(__name__)
 
 SAMPLE = 1024
 
@@ -47,6 +52,17 @@ class L3Request:
     prompt_keys: list[OffloadKey] = field(default_factory=list)
     skipped: int = 0
     probes: int = 0
+    repair_eligible: bool = field(init=False)
+    probe_hit: bool = False
+
+    def __post_init__(self) -> None:
+        # A hinted read can later truncate its hint to zero. It must never
+        # become eligible for read repair.
+        self.repair_eligible = not self.decode and self.hint == 0
+
+    def record_probe(self, hits: Sequence[bool]) -> None:
+        self.probes += len(hits)
+        self.probe_hit |= any(hits)
 
     def position(self, ctx: ReqContext, key: OffloadKey) -> int:
         end = ctx.get_offload_key_position(key)
@@ -64,6 +80,14 @@ class L3Request:
         return self.samples[sample] if sample < len(self.samples) else None
 
     def stored(
+        self, ctx: ReqContext, keys: Iterable[OffloadKey], strides: dict[int, int]
+    ) -> list[int]:
+        # Read repair only covers the promotion phase. A delayed read must
+        # not present an earlier write acknowledgement as a verified mget.
+        self.repair_eligible = False
+        return self._confirm(ctx, keys, strides)
+
+    def _confirm(
         self, ctx: ReqContext, keys: Iterable[OffloadKey], strides: dict[int, int]
     ) -> list[int]:
         # Each full-attention group must cover the same prefix. Out-of-order
@@ -95,3 +119,53 @@ class L3Request:
         delta = self.samples[first:count]
         self.emitted = max(self.emitted, count)
         return delta
+
+    def finish_load(
+        self,
+        ctx: ReqContext,
+        keys: Collection[OffloadKey],
+        result: JobResult,
+        strides: dict[int, int],
+        missing: bool,
+        domain: dict[str, str],
+        publish: Callable[[dict], None] | None,
+    ) -> None:
+        """Commit successful pages on the scheduler thread, never on probe."""
+        accepted = keys if result.success else result.successful_keys or ()
+        if not result.success:
+            seen = set(accepted)
+            end = min(self.position(ctx, k) for k in keys if k not in seen)
+            broken = self.truncate(end)
+            if missing and broken is not None and publish is not None:
+                publish(
+                    {
+                        **domain,
+                        "type": "L3_PRUNE_FROM",
+                        "broken_coarse_seq_hash": broken,
+                        "ts_ms": time.time_ns() // 1_000_000,
+                    }
+                )
+                logger.info(
+                    "L3_PRUNE_FROM req=%s hash=%d end=%d kept=%d hint=%d",
+                    ctx.req_id,
+                    broken,
+                    end,
+                    len(accepted),
+                    self.hint,
+                )
+        if not accepted:
+            return
+        # Direct reads also advance the durable cursor for later append ACKs.
+        # Only newly completed, contiguous 1K groups strictly before a gap count.
+        delta = self._confirm(ctx, accepted, strides)
+        if self.repair_eligible and self.probe_hit and delta and publish is not None:
+            publish(stored_event(domain, delta))
+
+
+def stored_event(domain: dict[str, str], delta: list[int]) -> dict:
+    return {
+        **domain,
+        "type": "L3_STORED",
+        "coarse_seq_hashes": delta,
+        "ts_ms": time.time_ns() // 1_000_000,
+    }

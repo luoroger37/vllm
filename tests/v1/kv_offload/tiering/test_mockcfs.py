@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Request-local invariants, independent of the storage transport."""
 
+import pytest
+
 from vllm.v1.kv_offload.base import ReqContext, make_offload_key
 from vllm.v1.kv_offload.tiering.l3 import L3Request
 
@@ -247,3 +249,115 @@ def test_scheduler_group_is_not_a_transport_kwarg(monkeypatch):
     assert result["data_parallel_rank"] == 3
     assert "routing_gpu_group" not in result
     assert cfg.routing_gpu_group == 8
+
+
+@pytest.mark.parametrize(
+    "hint,kept,expected",
+    [
+        (0, 4, [("L3_STORED", [101, 102])]),
+        (2048, 4, []),
+        (1024, 4, []),
+        (0, 3, [("L3_PRUNE_FROM", 102), ("L3_STORED", [101])]),
+        (2048, 1, [("L3_PRUNE_FROM", 101)]),
+        (0, 0, [("L3_PRUNE_FROM", 101)]),
+    ],
+)
+def test_mockcfs_read_repair(monkeypatch, hint, kept, expected):
+    from unittest.mock import MagicMock
+
+    import numpy as np
+
+    from vllm.v1.kv_offload.tiering.base import JobResult, TransferJob
+    from vllm.v1.kv_offload.tiering.fs.manager import FileSystemTierManager
+    from vllm.v1.kv_offload.tiering.fs.mockcfs import MockCFSTierManager, MockLookup
+
+    ctx = ReqContext("read")
+    l3 = L3Request([101, 102], hint)
+    ctx.set_state(l3)
+    keys = [make_offload_key(bytes([i]), 0) for i in range(4)]
+    for i, key in enumerate(keys):
+        ctx.set_offload_key_position(key, (i + 1) * 512)
+    m = MockCFSTierManager.__new__(MockCFSTierManager)
+    m.strides = {0: 512}
+    m.domain = dict(model_id="m", layout_key="layout", storage_domain="pool")
+    m._verified_prompt = {}
+    m.missing = {7} if kept < 4 else set()
+    m.pub = MagicMock()
+    m.http = MagicMock()
+    m.file_mapper = MagicMock()
+    m.relative = str
+    lookup = MockLookup.__new__(MockLookup)
+    lookup._tier = m
+    for key in keys[: hint // 512]:
+        assert lookup.lookup(key, ctx)
+    suffix = keys[hint // 512 :]
+    if suffix:
+        m.http.post.return_value.raise_for_status.return_value.json.return_value = [
+            True
+        ] * len(suffix)
+        assert all(lookup.batch_lookup(suffix, ctx))
+    assert not m.pub.send_json.called
+    job = TransferJob(7, keys, np.arange(4), True, ctx)
+    m.jobs = {7: job}
+    result = JobResult(7, kept == 4, keys[:kept] if kept < 4 else None)
+    monkeypatch.setattr(FileSystemTierManager, "get_finished_jobs", lambda _: [result])
+    assert list(m.get_finished_jobs()) == [result]
+    published = [call.args[0] for call in m.pub.send_json.call_args_list]
+    assert [
+        (
+            event["type"],
+            event.get("coarse_seq_hashes", event.get("broken_coarse_seq_hash")),
+        )
+        for event in published
+    ] == expected
+    if kept == 4:
+        m.jobs[7] = job
+        list(m.get_finished_jobs())
+        assert m.pub.send_json.call_count == len(expected)
+
+
+def test_fallback_proof_needs_a_positive_probe_and_all_groups():
+    from vllm.v1.kv_offload.tiering.base import JobResult
+
+    ctx = ReqContext("groups")
+    keys = [make_offload_key(b"h", i) for i in (0, 1)]
+    for k in keys:
+        ctx.set_offload_key_position(k, 1024)
+    strides = {0: 1024, 1: 1024}
+    success = JobResult(1, True)
+    events = []
+    for hits in ([False, False], [True, True]):
+        state = L3Request([17], 0)
+        state.record_probe(hits)
+        state.finish_load(ctx, keys[1:], success, strides, False, {}, events.append)
+        assert not events
+        state.finish_load(ctx, keys[:1], success, strides, False, {}, events.append)
+        assert len(events) == int(all(hits))
+    assert events.pop()["coarse_seq_hashes"] == [17]
+    # An acknowledged write cannot be mistaken for mget proof.
+    state = L3Request([17], 0)
+    state.record_probe([True, True])
+    assert not state.stored(ctx, keys[:1], strides)
+    state.finish_load(ctx, keys[1:], success, strides, False, {}, events.append)
+    assert not events
+
+
+def test_repair_ignores_successful_suffix_beyond_a_gap():
+    from vllm.v1.kv_offload.tiering.base import JobResult
+
+    ctx = ReqContext("holes")
+    state = L3Request([17, 18, 19], 0)
+    state.record_probe([True] * 3)
+    keys = [make_offload_key(bytes([i]), 0) for i in range(3)]
+    for i, k in enumerate(keys):
+        ctx.set_offload_key_position(k, 1024 * (i + 1))
+    events = []
+    result = JobResult(1, False, [keys[0], keys[2]])
+    state.finish_load(ctx, keys, result, {0: 1024}, True, {}, events.append)
+    prune, repair = events
+    assert prune["broken_coarse_seq_hash"] == 18
+    assert repair["coarse_seq_hashes"] == [17]
+    state.finish_load(
+        ctx, keys, JobResult(2, True), {0: 1024}, False, {}, events.append
+    )
+    assert len(events) == 2

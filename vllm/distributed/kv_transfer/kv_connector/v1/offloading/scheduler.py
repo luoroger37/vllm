@@ -566,14 +566,21 @@ class OffloadingConnectorScheduler:
         vllm_config: VllmConfig,
         kv_cache_config: KVCacheConfig,
     ):
+        tiers = spec.extra_config.get("secondary_tiers") or ()
         self._l3_page = next(
-            (
-                tier["index_block_size"]
-                for tier in (spec.extra_config.get("secondary_tiers") or ())
-                if tier["type"] == "mockcfs"
-            ),
+            (tier["index_block_size"] for tier in tiers if tier["type"] == "mockcfs"),
             None,
         )
+        # A request has one hint and one confirmation cursor. Never mix
+        # confirmations across multiple indexed storage domains.
+        eic_pages = [
+            tier["l3_events"]["index_block_size"]
+            for tier in tiers
+            if tier["type"] == "eic" and tier.get("l3_events") is not None
+        ]
+        if len(eic_pages) + int(self._l3_page is not None) > 1:
+            raise ValueError("Only one L3 event domain per scheduler is supported")
+        self._eic_l3_page = eic_pages[0] if eic_pages else None
         self.config = SchedulerOffloadConfig.from_spec(
             spec, vllm_config, kv_cache_config
         )
@@ -1256,6 +1263,10 @@ class OffloadingConnectorScheduler:
         req_context = _create_req_context(request)
         if self._l3_page is not None:
             req_context.set_state(mockcfs_request(request, self._l3_page))
+        elif self._eic_l3_page is not None and not (
+            request.kv_transfer_params or {}
+        ).get("do_remote_prefill"):
+            req_context.set_state(mockcfs_request(request, self._eic_l3_page))
         with self._manager_locked():
             offloading_context = self.manager.on_new_request(req_context)
         req_status = RequestOffloadState(

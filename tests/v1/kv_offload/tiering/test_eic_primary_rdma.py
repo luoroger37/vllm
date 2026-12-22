@@ -84,7 +84,9 @@ def make_tier(monkeypatch):
         torch, "empty", lambda *args, pin_memory=False, **kw: torch_empty(*args, **kw)
     )
 
-    def make(world_size=1, register_primary=True, native_crc=True):
+    def make(
+        world_size=1, register_primary=True, native_crc=True, *, l3_events=None, slots=8
+    ):
         def storage():
             client = Storage(register_primary)
             storage_instances.append(client)
@@ -104,6 +106,7 @@ def make_tier(monkeypatch):
                 ValueRange=SimpleNamespace,
                 SetOption=SimpleNamespace,
                 GetOption=SimpleNamespace,
+                ExistOption=SimpleNamespace,
                 InitOption=SimpleNamespace,
                 InitAdvancedOption=SimpleNamespace,
                 MemoryInfo=SimpleNamespace,
@@ -135,10 +138,10 @@ def make_tier(monkeypatch):
             packed_group_byte_ranges=((8, ((0, 12), (16, 48))),),
             packed_pcp_replicated_groups=(8,),
         )
-        host = bytearray([0xA5] * (8 * world_size * 64))
+        host = bytearray([0xA5] * (slots * world_size * 64))
         tier = EicTierManager(
             CPUOffloadingSpec(config),
-            memoryview(host).cast("B", shape=(8, world_size * 64)),
+            memoryview(host).cast("B", shape=(slots, world_size * 64)),
             "eic",
             "mock",
             "test",
@@ -154,6 +157,7 @@ def make_tier(monkeypatch):
             atomic_page_publish=True,
             checksum_mode="crc32c",
             zero_copy_pages=True,
+            l3_events=l3_events,
         )
         tiers.append(tier)
         return tier, storage_instances[-1], host, crc.value
@@ -217,3 +221,130 @@ def test_direct_descriptors_cover_the_primary_region(make_tier):
     tier, _, host, _ = make_tier()
     assert len(tier._primary_span_buffers) == len(host) // tier.block_size_bytes
     assert all(len(slot) == 3 for slot in tier._primary_span_buffers)
+
+
+@pytest.mark.parametrize(
+    "hint,gap,expected",
+    [
+        (0, None, [("L3_STORED", [101, 102])]),
+        (2048, None, []),
+        (1024, None, []),  # probing beyond a positive hint must not trigger repair
+        (0, 17, [("L3_PRUNE_FROM", 102), ("L3_STORED", [101])]),
+        (0, 0, [("L3_PRUNE_FROM", 101)]),
+        (2048, 0, [("L3_PRUNE_FROM", 101)]),
+        (0, "timeout", []),
+        (0, "no_probe", []),
+    ],
+)
+def test_eic_read_repair_after_verified_mget(
+    make_tier, monkeypatch, hint, gap, expected
+):
+    from uuid import uuid4
+
+    import numpy as np
+    import zmq
+
+    from vllm.v1.kv_offload.base import LookupResult, ReqContext
+    from vllm.v1.kv_offload.tiering.base import TransferJob
+    from vllm.v1.kv_offload.tiering.l3 import L3Request
+
+    endpoint = f"inproc://{uuid4()}"
+    domain = dict(model_id="m", layout_key="layout", storage_domain="pool")
+    with zmq.Context.instance().socket(zmq.SUB) as sub:
+        sub.subscribe(b"")
+        sub.bind(endpoint)
+        tier, storage, host, crc = make_tier(
+            slots=32,
+            l3_events=dict(**domain, index_block_size=64, event_endpoint=endpoint),
+        )
+        ctx = ReqContext("test", prompt_tokens=2049)
+        state = L3Request([101, 102], hint)
+        ctx.set_state(state)
+        keys = []
+        payload = bytes(range(44))
+        for i in range(32):
+            raw = bytes([i])
+            key = make_offload_key(raw, 8)
+            keys.append(key)
+            ctx.set_offload_key_position(key, (i + 1) * 64)
+            storage.pages[tier._page_key(raw)] = payload + crc(payload).to_bytes(4)
+
+        def probe(names, option):
+            assert all(name in storage.pages for name in names)
+            return 0, SimpleNamespace(status_codes=[0] * len(names))
+
+        monkeypatch.setattr(storage, "mexist", probe, raising=False)
+        for key in keys[: hint // 64]:
+            assert tier.lookup(key, ctx) == LookupResult.HIT
+        suffix = keys[hint // 64 :]
+        if suffix and gap != "no_probe":
+            assert all(tier._lookup.batch_lookup(suffix, ctx))
+        assert not sub.poll(0)
+        if isinstance(gap, int):
+            del storage.pages[tier._page_key(bytes([gap]))]
+        if gap == "timeout":
+
+            def timeout(*args):
+                raise TimeoutError
+
+            monkeypatch.setattr(storage, "mget", timeout)
+        tier.submit_load(TransferJob(7, keys, np.arange(32), True, ctx))
+        tier.drain_jobs()
+        assert not sub.poll(0)
+        (result,) = tier.get_finished_jobs()
+        assert result.success == (gap in (None, "no_probe"))
+        assert state.probes == (0 if gap == "no_probe" else len(suffix))
+        assert state.skipped == hint // 64
+        for kind, val in expected:
+            assert sub.poll(1000)
+            event = sub.recv_json()
+            stamp = event.pop("ts_ms")
+            assert stamp > 0
+            field = (
+                "coarse_seq_hashes" if kind == "L3_STORED" else "broken_coarse_seq_hash"
+            )
+            assert event == dict(domain, type=kind, **{field: val})
+        assert not sub.poll(10)
+
+
+@pytest.mark.parametrize("ok", [False, True])
+def test_eic_store_event_waits_for_ack(make_tier, monkeypatch, ok):
+    from uuid import uuid4
+
+    import numpy as np
+    import zmq
+
+    from vllm.v1.kv_offload.base import ReqContext
+    from vllm.v1.kv_offload.tiering.base import TransferJob
+    from vllm.v1.kv_offload.tiering.l3 import L3Request
+
+    endpoint = f"inproc://{uuid4()}"
+    domain = dict(model_id="m", layout_key="layout", storage_domain="pool")
+    with zmq.Context.instance().socket(zmq.SUB) as sub:
+        sub.subscribe(b"")
+        sub.bind(endpoint)
+        tier, storage, _, _ = make_tier(
+            slots=16,
+            l3_events=dict(**domain, index_block_size=64, event_endpoint=endpoint),
+        )
+        ctx = ReqContext("ack", prompt_tokens=1025)
+        ctx.set_state(L3Request([333], 0))
+        keys = [make_offload_key(bytes([i]), 8) for i in range(16)]
+        for i, k in enumerate(keys):
+            ctx.set_offload_key_position(k, (i + 1) * 64)
+        if not ok:
+
+            def timeout(*args):
+                raise TimeoutError
+
+            monkeypatch.setattr(storage, "mset", timeout)
+        tier.submit_store(TransferJob(1, keys, np.arange(16), False, ctx))
+        tier.drain_jobs()
+        assert not sub.poll(0)
+        (result,) = tier.get_finished_jobs()
+        assert result.success == ok
+        if ok:
+            assert sub.poll(1000)
+            event = sub.recv_json()
+            assert event["type"] == "L3_STORED" and event["coarse_seq_hashes"] == [333]
+        assert not sub.poll(10)
