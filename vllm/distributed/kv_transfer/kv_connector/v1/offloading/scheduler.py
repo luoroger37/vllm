@@ -61,7 +61,7 @@ from vllm.v1.kv_offload.base import (
     TierMatcher,
     make_offload_key,
 )
-from vllm.v1.kv_offload.tiering.l3 import SAMPLE, L3Request
+from vllm.v1.kv_offload.tiering.l3 import SAMPLE, L3ReadPolicy, L3Request
 from vllm.v1.kv_offload.tiering.manager import TieringOffloadingManager
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput
@@ -567,20 +567,19 @@ class OffloadingConnectorScheduler:
         kv_cache_config: KVCacheConfig,
     ):
         tiers = spec.extra_config.get("secondary_tiers") or ()
-        self._l3_page = next(
-            (tier["index_block_size"] for tier in tiers if tier["type"] == "mockcfs"),
-            None,
-        )
-        # A request has one hint and one confirmation cursor. Never mix
-        # confirmations across multiple indexed storage domains.
-        eic_pages = [
-            tier["l3_events"]["index_block_size"]
+        # A request has a single hint and a single confirmation cursor.
+        indexed = [
+            (tier["type"], tier if tier["type"] == "mockcfs" else tier["l3_events"])
             for tier in tiers
-            if tier["type"] == "eic" and tier.get("l3_events") is not None
+            if tier["type"] == "mockcfs"
+            or (tier["type"] == "eic" and tier.get("l3_events") is not None)
         ]
-        if len(eic_pages) + int(self._l3_page is not None) > 1:
+        if len(indexed) > 1:
             raise ValueError("Only one L3 event domain per scheduler is supported")
-        self._eic_l3_page = eic_pages[0] if eic_pages else None
+        kind, options = indexed[0] if indexed else (None, {})
+        self._l3_policy = L3ReadPolicy.parse(options)
+        self._l3_page = options["index_block_size"] if kind == "mockcfs" else None
+        self._eic_l3_page = options["index_block_size"] if kind == "eic" else None
         self.config = SchedulerOffloadConfig.from_spec(
             spec, vllm_config, kv_cache_config
         )
@@ -1262,11 +1261,15 @@ class OffloadingConnectorScheduler:
         """Called when a new request is added to the scheduler."""
         req_context = _create_req_context(request)
         if self._l3_page is not None:
-            req_context.set_state(mockcfs_request(request, self._l3_page))
+            req_context.set_state(
+                mockcfs_request(request, self._l3_page, policy=self._l3_policy)
+            )
         elif self._eic_l3_page is not None and not (
             request.kv_transfer_params or {}
         ).get("do_remote_prefill"):
-            req_context.set_state(mockcfs_request(request, self._eic_l3_page))
+            req_context.set_state(
+                mockcfs_request(request, self._eic_l3_page, policy=self._l3_policy)
+            )
         with self._manager_locked():
             offloading_context = self.manager.on_new_request(req_context)
         req_status = RequestOffloadState(

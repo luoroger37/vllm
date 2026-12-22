@@ -25,7 +25,6 @@ from queue import Empty, SimpleQueue
 from typing import Any, ClassVar
 
 import torch
-import zmq
 
 from vllm.logger import init_logger
 from vllm.v1.kv_offload.base import (
@@ -50,7 +49,7 @@ from vllm.v1.kv_offload.tiering.base import (
 )
 from vllm.v1.kv_offload.tiering.eic_page import EicPageChunks, EicPageLayout
 from vllm.v1.kv_offload.tiering.host_budget import HostByteBudget, HostByteLease
-from vllm.v1.kv_offload.tiering.l3 import SAMPLE, L3Request, stored_event
+from vllm.v1.kv_offload.tiering.l3 import L3EventClient, L3EventsConfig, L3Request
 
 logger = init_logger(__name__)
 
@@ -136,6 +135,10 @@ class _EicLookup(AsyncLookupManager):
             context_independent=not tier._read_recompute_tokens_per_second
             and tier._l3_pub is None,
         )
+
+    def check_tail(self, keys: list[OffloadKey], ctx: ReqContext) -> list[bool]:
+        window = ctx.get_state(_EicReadWindow)
+        return self._tier.exists(keys, window.deadline if window else None, strict=True)
 
     def batch_lookup(
         self, keys: list[OffloadKey], req_context: ReqContext
@@ -328,30 +331,12 @@ class EicTierManager(SecondaryTierManager):
         if offloading_spec.blocks_per_chunk != 1:
             raise ValueError("EIC direct layout requires one GPU block per chunk")
         config = offloading_spec.config
-        self._l3_pub: zmq.Socket | None = None
-        if l3_events is not None:
-            width = l3_events["index_block_size"]
-            if type(width) is not int or width <= 0 or SAMPLE % width:
-                raise ValueError("EIC L3 index_block_size must divide 1024")
-            self._l3_domain = {
-                name: l3_events[name]
-                for name in ("model_id", "layout_key", "storage_domain")
-            }
-            endpoint_l3 = l3_events["event_endpoint"]
-            if any(
-                not isinstance(x, str) or not x
-                for x in (*self._l3_domain.values(), endpoint_l3)
-            ):
-                raise ValueError(
-                    "EIC L3 requires an endpoint and nonempty domain strings"
-                )
-            self._l3_strides = {
-                g.group_id: g.tokens_per_block
-                for g in config.groups
-                if g.sliding_window_size_in_chunks is None
-            }
-            if not self._l3_strides:
-                raise ValueError("EIC L3 requires a full attention group")
+        self._l3_pub: L3EventClient | None = None
+        events = (
+            L3EventsConfig.parse(l3_events, offloading_spec)
+            if l3_events is not None
+            else None
+        )
         self._engine_id = config.engine_id
         self._write_receipts = os.getenv("EIC_WRITE_RECEIPTS") == "1"
         self._read_receipts = os.getenv("EIC_READ_RECEIPTS") == "1"
@@ -623,10 +608,11 @@ class EicTierManager(SecondaryTierManager):
             return _EicLane(client, staging, view)
 
         try:
-            if l3_events is not None and config.parallel.rank == 0:
-                self._l3_pub = zmq.Context.instance().socket(zmq.PUB)
-                self._resources.callback(self._l3_pub.close, linger=0)
-                self._l3_pub.connect(endpoint_l3)
+            if events is not None and config.parallel.rank == 0:
+                self._l3_pub = L3EventClient(
+                    events, config.parallel.data_parallel_index
+                )
+                self._resources.callback(self._l3_pub.close)
             shared_storage = open_storage()
             self._write_lane = open_lane(shared_storage)
             self._read_lanes: SimpleQueue[_EicLane] = SimpleQueue()
@@ -810,12 +796,16 @@ class EicTierManager(SecondaryTierManager):
         return [True if found else False if next(full) else None for found in replica]
 
     def exists(
-        self, keys: list[OffloadKey], deadline: float | None = None
+        self,
+        keys: list[OffloadKey],
+        deadline: float | None = None,
+        *,
+        strict: bool = False,
     ) -> list[bool]:
         if deadline is None:
             deadline = self._deadline(self._read_timeout_ms)
         if self._page_layout is not None:
-            return self._pages_exist(keys, deadline)
+            return self._pages_exist(keys, deadline, strict=strict)
         found = []
         try:
             for start in range(0, len(keys), self._batch_chunks):
@@ -826,12 +816,14 @@ class EicTierManager(SecondaryTierManager):
                 )
                 found.extend(mode is not None for mode in modes)
         except Exception as exc:
+            if strict:
+                raise
             logger.warning("EIC probe failed; falling back to recomputation: %s", exc)
             found.extend([False] * (len(keys) - len(found)))
         return found
 
     def _pages_exist(
-        self, keys: list[OffloadKey], deadline: float | None
+        self, keys: list[OffloadKey], deadline: float | None, *, strict: bool
     ) -> list[bool]:
         names = [self._page_key(get_offload_block_hash(key)) for key in keys]
         unique = list(dict.fromkeys(names))
@@ -841,6 +833,8 @@ class EicTierManager(SecondaryTierManager):
                 hits = self._exist_names(batch, self._lookup_client, deadline)
                 results.update(zip(batch, hits, strict=True))
         except Exception as exc:
+            if strict:
+                raise
             logger.warning("EIC page probe failed: %s", exc)
         return [results.get(name, False) for name in names]
 
@@ -1750,21 +1744,31 @@ class EicTierManager(SecondaryTierManager):
         length = req_context.prompt_tokens
         if length is not None and length < self._read_min_prompt_tokens:
             return LookupResult.MISS
+        l3 = req_context.get_state(L3Request) if self._l3_pub is not None else None
         deadline = self._request_read_deadline(req_context)
         if deadline is not None and time.monotonic() >= deadline:
+            # The request budget takes precedence over a late tail verdict.
+            if l3 is not None:
+                l3.cancel_tail()
             return LookupResult.MISS
-        if self._l3_pub is not None and (l3 := req_context.get_state(L3Request)):
-            end = l3.position(req_context, key)
-            if l3.failed_at is not None and end >= l3.failed_at:
-                return LookupResult.MISS
-            if end <= l3.hint:
-                l3.skipped += 1
-                return LookupResult.HIT
+        if l3 is not None:
+            decision = l3.decide_lookup(
+                req_context,
+                key,
+                self._lookup,
+                self._l3_pub,
+                self._lookup.check_tail,
+                cached_only=cached_only,
+            )
+            if decision is not None:
+                return decision
         found = (
             self._lookup.cached_result(key)
             if cached_only
             else self._lookup.lookup(key, req_context)
         )
+        if l3 is not None:
+            l3.on_probe_result(found)
         if found is None:
             return LookupResult.RETRY
         return LookupResult.HIT if found else LookupResult.MISS
@@ -2072,20 +2076,26 @@ class EicTierManager(SecondaryTierManager):
                     self._record_read_result(job, result)
                 ctx = job.req_context
                 if self._l3_pub is not None and (l3 := ctx.get_state(L3Request)):
+                    config = self._l3_pub.config
                     if job.is_promotion:
-                        l3.finish_load(
+                        l3.on_load_finished(
                             ctx,
                             job.keys,
                             result,
-                            self._l3_strides,
+                            config.strides,
                             isinstance(result, _EicResult) and result.missing,
-                            self._l3_domain,
+                            config.domain,
                             self._l3_pub.send_json,
                         )
-                    elif result.success:
-                        delta = l3.stored(ctx, job.keys, self._l3_strides)
-                        if delta:
-                            self._l3_pub.send_json(stored_event(self._l3_domain, delta))
+                    else:
+                        l3.on_store_finished(
+                            ctx,
+                            job.keys,
+                            config.strides,
+                            result.success,
+                            config.domain,
+                            self._l3_pub.send_json,
+                        )
                 yield result
             finally:
                 if result.deferred_release is None:
@@ -2132,6 +2142,8 @@ class EicTierManager(SecondaryTierManager):
                 state.first_gap = position
 
     def on_request_finished(self, req_context: ReqContext) -> None:
+        if self._l3_pub is not None and (l3 := req_context.get_state(L3Request)):
+            l3.cancel_tail()
         self._read_deadlines.pop(req_context.req_id, None)
         self._lookup.cleanup(req_context.req_id)
 

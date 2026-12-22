@@ -3,19 +3,16 @@
 
 import errno
 import json
-import time
-import uuid
 from collections.abc import Callable, Iterable
 from dataclasses import replace
 from itertools import chain
 from pathlib import Path
 
 import httpx
-import zmq
 
-from vllm.distributed.kv_events import EventBatch, ZmqEventPublisher
 from vllm.logger import init_logger
 from vllm.v1.kv_offload.base import (
+    LookupResult,
     OffloadingSpec,
     OffloadKey,
     ReqContext,
@@ -26,33 +23,54 @@ from vllm.v1.kv_offload.tiering.fs.manager import (
     FileSystemTierManager,
     FsAsyncLookupManager,
 )
-from vllm.v1.kv_offload.tiering.l3 import SAMPLE, L3Request, stored_event
+from vllm.v1.kv_offload.tiering.l3 import (
+    SAMPLE,
+    L3EventClient,
+    L3EventsConfig,
+    L3Request,
+)
 
 logger = init_logger(__name__)
 
 
 class MockLookup(FsAsyncLookupManager):
     def lookup(self, key: OffloadKey, req_context: ReqContext) -> bool | None:
-        if l3 := req_context.get_state(L3Request):
-            if l3.decode:
-                return False
-            end = l3.position(req_context, key)
-            if l3.failed_at is not None and end >= l3.failed_at:
-                return False
-            if end <= l3.hint:
-                l3.skipped += 1
-                return True
-
         tier = self._tier
         assert isinstance(tier, MockCFSTierManager)
+        l3 = req_context.get_state(L3Request)
+        if l3 is not None:
+            decision = l3.decide_lookup(
+                req_context, key, self, tier._l3_client, self.check_tail
+            )
+            if decision is LookupResult.RETRY:
+                return None
+            if decision is not None:
+                return decision is LookupResult.HIT
+
         length = req_context.prompt_tokens
         if length is not None and length < tier.read_min_prompt_tokens:
             return False
-        return super().lookup(key, req_context)
+        found = super().lookup(key, req_context)
+        return l3.on_probe_result(found) if l3 is not None else found
 
-    def batch_lookup(
-        self, keys: list[OffloadKey], req_context: ReqContext
-    ) -> Iterable[bool]:
+    def check_tail(self, keys: list[OffloadKey], ctx: ReqContext) -> list[bool]:
+        tier = self._tier
+        assert isinstance(tier, MockCFSTierManager)
+        if tier.http is not None:
+            return self._exists(keys, ctx)
+        # faccessat/os.path.exists collapse I/O errors into False. Only ENOENT
+        # is evidence that a published checkpoint has disappeared.
+        hits = []
+        for key in keys:
+            try:
+                Path(tier.file_mapper.get_file_name(key)).stat()
+            except FileNotFoundError:
+                hits.append(False)
+            else:
+                hits.append(True)
+        return hits
+
+    def _exists(self, keys: list[OffloadKey], req_context: ReqContext) -> list[bool]:
         tier = self._tier
         assert isinstance(tier, MockCFSTierManager)
         if tier.http is None:
@@ -66,6 +84,12 @@ class MockLookup(FsAsyncLookupManager):
                 or any(type(hit) is not bool for hit in hits)
             ):
                 raise ValueError("invalid MockCFS lookup response")
+        return hits
+
+    def batch_lookup(
+        self, keys: list[OffloadKey], req_context: ReqContext
+    ) -> Iterable[bool]:
+        hits = self._exists(keys, req_context)
         if l3 := req_context.get_state(L3Request):
             l3.record_probe(hits)
         return hits
@@ -75,6 +99,7 @@ class MockCFSTierManager(FileSystemTierManager):
     """Use the FS transfer queue and partial promotion completion unchanged."""
 
     lookup_cls = MockLookup
+    _l3_client: L3EventClient | None = None
 
     def __init__(
         self,
@@ -94,30 +119,34 @@ class MockCFSTierManager(FileSystemTierManager):
         replay_steps: int = 16384,
         read_min_prompt_tokens: int = 0,
         store_min_prompt_tokens: int = 0,
+        read_mode: str = "optimistic",
+        tail_probe_min_tokens: int = 16384,
         **kwargs,
     ):
-        if not 1 <= replay_steps <= 16384:
-            raise ValueError("invalid MockCFS replay window")
-        if index_block_size <= 0 or SAMPLE % index_block_size or min_tokens < 0:
-            raise ValueError("invalid MockCFS block size or admission threshold")
+        events = L3EventsConfig.parse(
+            dict(
+                model_id=model_id,
+                layout_key=layout_key,
+                storage_domain=storage_domain,
+                event_endpoint=event_endpoint,
+                index_block_size=index_block_size,
+                replay_endpoint=replay_endpoint,
+                replay_steps=replay_steps,
+                read_mode=read_mode,
+                tail_probe_min_tokens=tail_probe_min_tokens,
+            ),
+            offloading_spec,
+        )
         if any(
             type(limit) is not int or limit < 0
-            for limit in (read_min_prompt_tokens, store_min_prompt_tokens)
+            for limit in (min_tokens, read_min_prompt_tokens, store_min_prompt_tokens)
         ):
             raise ValueError(
                 "MockCFS read and store minimums must be non-negative integers"
             )
         config = offloading_spec.config
-        self.strides = {
-            group.group_id: group.tokens_per_block * offloading_spec.blocks_per_chunk
-            for group in config.groups
-            if group.sliding_window_size_in_chunks is None
-        }
-        if not self.strides:
-            raise ValueError("MockCFS requires a full-attention group")
-        self.domain = dict(
-            model_id=model_id, layout_key=layout_key, storage_domain=storage_domain
-        )
+        self.strides = events.strides
+        self.domain = events.domain
         self.min_tokens = min_tokens
         self.read_min_prompt_tokens = read_min_prompt_tokens
         self.store_min_prompt_tokens = store_min_prompt_tokens
@@ -138,34 +167,25 @@ class MockCFSTierManager(FileSystemTierManager):
             else None
         )
         self.pub = None
-        # The per-DP scheduler owns a single transfer job spanning all TP/PP
-        # ranks. complete_store() gates cascade on pending_count == 0.
-        if config.parallel.rank == 0 and replay_endpoint is not None:
-            self.pub = ZmqEventPublisher(
-                data_parallel_rank=config.parallel.data_parallel_index,
-                endpoint=event_endpoint,
-                replay_endpoint=replay_endpoint,
-                topic=f"l3/{uuid.uuid4().hex}",
-                buffer_steps=replay_steps,
-                max_queue_size=8192,
-            )
-        elif config.parallel.rank == 0:
-            self.pub = zmq.Context.instance().socket(zmq.PUB)
-            self.pub.setsockopt(zmq.LINGER, 0)
-            self.pub.connect(event_endpoint)
         self.jobs: dict[JobId, TransferJob] = {}
         self.missing: set[JobId] = set()
         self._verified_prompt: dict[JobId, list[OffloadKey]] = {}
-        super().__init__(
-            offloading_spec, primary_kv_view, tier_type, root_dir, **kwargs
-        )
+        try:
+            if config.parallel.rank == 0:
+                self._l3_client = L3EventClient(
+                    events, config.parallel.data_parallel_index
+                )
+                self.pub = self._l3_client.publisher
+            super().__init__(
+                offloading_spec, primary_kv_view, tier_type, root_dir, **kwargs
+            )
+        except BaseException:
+            self._close_io()
+            raise
 
     def _publish(self, event: dict) -> None:
-        if isinstance(self.pub, ZmqEventPublisher):
-            self.pub.publish(EventBatch(ts=time.time(), events=[event]))
-        else:
-            assert self.pub is not None
-            self.pub.send_json(event)
+        assert self.pub is not None
+        L3EventClient.publish(self.pub, event)
 
     def relative(self, path: str) -> str:
         return Path(path).relative_to(self.root).as_posix()
@@ -276,7 +296,7 @@ class MockCFSTierManager(FileSystemTierManager):
         def store_and_check() -> None:
             store()
             try:
-                hits = self._lookup_manager.batch_lookup(keys, ctx)
+                hits = self._lookup_manager._exists(keys, ctx)
                 self._verified_prompt[job.job_id] = [
                     key for key, hit in zip(keys, hits, strict=True) if hit
                 ]
@@ -315,7 +335,7 @@ class MockCFSTierManager(FileSystemTierManager):
             missing = job.job_id in self.missing
             self.missing.discard(job.job_id)
             if l3 and job.is_promotion:
-                l3.finish_load(
+                l3.on_load_finished(
                     ctx,
                     job.keys,
                     result,
@@ -324,37 +344,45 @@ class MockCFSTierManager(FileSystemTierManager):
                     self.domain,
                     self._publish if self.pub is not None else None,
                 )
-            elif (
-                l3
-                and result.success
-                and self.pub is not None
-                and (l3.decode or (ctx.prompt_tokens or 0) >= self.min_tokens)
-            ):
-                for key in job.keys:
-                    group = get_offload_group_idx(key)
-                    if group in self.strides and l3.position(ctx, key) % SAMPLE == 0:
+            elif l3:
+                publish = self.pub is not None and (
+                    l3.decode or (ctx.prompt_tokens or 0) >= self.min_tokens
+                )
+                delta = l3.on_store_finished(
+                    ctx,
+                    chain(prompt, job.keys),
+                    self.strides,
+                    result.success,
+                    self.domain,
+                    self._publish if publish else None,
+                )
+                if result.success and publish:
+                    for key in job.keys:
+                        group = get_offload_group_idx(key)
+                        if (
+                            group in self.strides
+                            and l3.position(ctx, key) % SAMPLE == 0
+                        ):
+                            logger.info(
+                                "MockCFS sample req=%s group=%d end=%d path=%s",
+                                ctx.req_id,
+                                group,
+                                l3.position(ctx, key),
+                                self.relative(self.file_mapper.get_file_name(key)),
+                            )
+                    if delta:
                         logger.info(
-                            "MockCFS sample req=%s group=%d end=%d path=%s",
+                            "L3_ACK req=%s decode=%s hashes=%s",
                             ctx.req_id,
-                            group,
-                            l3.position(ctx, key),
-                            self.relative(self.file_mapper.get_file_name(key)),
+                            l3.decode,
+                            delta,
                         )
-                delta = l3.stored(ctx, chain(prompt, job.keys), self.strides)
-                if delta:
-                    logger.info(
-                        "L3_ACK req=%s decode=%s hashes=%s",
-                        ctx.req_id,
-                        l3.decode,
-                        delta,
-                    )
-                    self._publish(stored_event(self.domain, delta))
-                    logger.info(
-                        "L3_STORED req=%s delta=%d through=%d",
-                        ctx.req_id,
-                        len(delta),
-                        l3.emitted * SAMPLE,
-                    )
+                        logger.info(
+                            "L3_STORED req=%s delta=%d through=%d",
+                            ctx.req_id,
+                            len(delta),
+                            l3.emitted * SAMPLE,
+                        )
             if job.is_promotion:
                 logger.info(
                     "MockCFS read req=%s keys=%d success=%s",
@@ -367,20 +395,15 @@ class MockCFSTierManager(FileSystemTierManager):
     def on_request_finished(self, req_context: ReqContext) -> None:
         super().on_request_finished(req_context)
         if l3 := req_context.get_state(L3Request):
-            logger.info(
-                "MockCFS req=%s hint=%d skipped=%d probes=%d failed_at=%s",
-                req_context.req_id,
-                l3.hint,
-                l3.skipped,
-                l3.probes,
-                l3.failed_at,
-            )
+            l3.cancel_tail()
+            l3.log_stats(req_context.req_id)
 
     def shutdown(self) -> None:
         super().shutdown()
-        if isinstance(self.pub, ZmqEventPublisher):
-            self.pub.shutdown()
-        elif self.pub is not None:
-            self.pub.close()
+        self._close_io()
+
+    def _close_io(self) -> None:
+        if self._l3_client is not None:
+            self._l3_client.close()
         if self.http is not None:
             self.http.close()

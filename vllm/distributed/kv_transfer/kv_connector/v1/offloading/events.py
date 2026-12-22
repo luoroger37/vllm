@@ -46,6 +46,7 @@ from vllm.v1.kv_offload.base import (
     get_offload_block_hash,
     get_offload_group_idx,
 )
+from vllm.v1.kv_offload.tiering.l3 import L3ReadPolicy
 from vllm.v1.request import Request
 
 if TYPE_CHECKING:
@@ -469,14 +470,23 @@ class OffloadingEventsTracker:
             )
 
 
-def mockcfs_request(req: Request, block_size: int, *, generated: bool = False):
+_DEFAULT_L3_POLICY = L3ReadPolicy()
+
+
+def mockcfs_request(
+    req: Request,
+    block_size: int,
+    *,
+    generated: bool = False,
+    policy: L3ReadPolicy = _DEFAULT_L3_POLICY,
+):
     """Snapshot sequence identity while the scheduler owns the prompt."""
     from vllm.v1.kv_offload.tiering.l3 import SAMPLE, L3Request, sequence_samples
 
     params = req.kv_transfer_params or {}
     if not generated and params.get("do_remote_prefill"):
         # Defer hashing until a committed decode checkpoint is available.
-        return L3Request([], 0, decode=True)
+        return L3Request([], 0, decode=True, policy=policy)
     hint = params.get("l3_hit_hint", 0)
     if (
         type(hint) is not int
@@ -504,4 +514,4 @@ def mockcfs_request(req: Request, block_size: int, *, generated: bool = False):
         req.lora_request.name if req.lora_request else None,
         by_block,
     )
-    return L3Request(samples, hint)
+    return L3Request(samples, hint, policy=policy)

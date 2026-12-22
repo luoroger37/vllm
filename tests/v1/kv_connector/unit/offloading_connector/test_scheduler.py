@@ -6077,3 +6077,33 @@ def test_indexed_eic_attaches_read_repair_only_on_prefill(decode):
     assert (state is None) == decode
     if not decode:
         assert state.repair_eligible and not state.probe_hit
+
+
+@pytest.mark.parametrize("backend", ["mockcfs", "eic"])
+@pytest.mark.parametrize("mode", ["optimistic", "pessimistic", "tail_probe"])
+def test_scheduler_snapshots_l3_policy(backend, mode):
+    from dataclasses import replace
+
+    from vllm.v1.kv_offload.tiering.l3 import L3Request, L3State
+
+    options = dict(index_block_size=128, read_mode=mode, tail_probe_min_tokens=2048)
+    tier = (
+        dict(type=backend, l3_events=options)
+        if backend == "eic"
+        else dict(type=backend, **options)
+    )
+    # Test policy binding independently of the worker's packed page layout.
+    model = _make_vllm_config(extra_config={"self_describing_kv_events": True})
+    model.speculative_config = None
+    cache = _make_mamba_hybrid_kv_cache_config()
+    config = build_offloading_config(model, cache)
+    spec = MockOffloadingSpec(
+        replace(config, extra_config={**config.extra_config, "secondary_tiers": [tier]})
+    )
+    scheduler = OffloadingConnectorScheduler(spec, model, cache)
+    _make_partial_tail_request(scheduler, {"l3_hit_hint": 0})
+    ctx = scheduler._req_status["req"].req_context
+    state = ctx.get_state(L3Request)
+    assert state.state is L3State.INIT and state.mode.value == mode
+    assert state.policy.tail_probe_min_tokens == 2048
+    assert state.initial_hint == 0 and state.repair_eligible

@@ -19,8 +19,8 @@ There is no explicit lock.  Thread safety is achieved by ownership:
   the manager lock, so the accesses stay serialized.
 
 * _lookup_queue is written by the scheduler (flush → put_nowait, one item
-  per step) and read by the background thread (get).  queue.Queue is
-  thread-safe.
+  per step, plus uncached one-shot probes) and read by the background
+  thread (get). A Future carries each one-shot verdict back to the owner.
 
 * _pending_results is written by the background thread (put) and read by
   the scheduler (get_nowait inside drain_results).  queue.SimpleQueue is
@@ -39,7 +39,8 @@ the same probe.
 import queue
 import threading
 from abc import ABC, abstractmethod
-from collections.abc import Collection, Iterable
+from collections.abc import Callable, Collection, Iterable
+from concurrent.futures import Future
 from dataclasses import dataclass, field
 from enum import Enum, auto
 
@@ -65,6 +66,12 @@ class LookupState:
     # explicitly marked missing after a failed load.
     result: bool | None = None
     request_ids: set[str] = field(default_factory=set)  # requests asking for the lookup
+
+
+@dataclass(slots=True)
+class _Probe:
+    check: Callable[[], bool]
+    result: Future[bool]
 
 
 class AsyncLookupManager(ABC):
@@ -114,7 +121,7 @@ class AsyncLookupManager(ABC):
         # Scheduler → worker: one full step's batch per item.
         # None is used as a shutdown sentinel.
         self._lookup_queue: queue.SimpleQueue[
-            list[tuple[OffloadKey, ReqContext, int]] | None
+            list[tuple[OffloadKey, ReqContext, int]] | _Probe | None
         ] = queue.SimpleQueue()
 
         # Worker → scheduler: completed result batches.
@@ -203,6 +210,12 @@ class AsyncLookupManager(ABC):
         if in_flight_batch:
             self._lookup_queue.put(in_flight_batch)
 
+    def submit_probe(self, check: Callable[[], bool]) -> Future[bool]:
+        """Run one request-local check without populating the shared key cache."""
+        result: Future[bool] = Future()
+        self._lookup_queue.put(_Probe(check, result))
+        return result
+
     def notify_on_completion(self, event: threading.Event) -> None:
         """Wake the owner after the worker publishes a batch."""
         self._completion_event = event
@@ -283,6 +296,19 @@ class AsyncLookupManager(ABC):
             pending = self._lookup_queue.get()
             if pending is None:
                 break
+
+            if isinstance(pending, _Probe):
+                if pending.result.set_running_or_notify_cancel():
+                    try:
+                        hit = pending.check()
+                    except Exception as exc:
+                        # Deliver I/O errors to the owner, distinct from a miss.
+                        pending.result.set_exception(exc)
+                    else:
+                        pending.result.set_result(hit)
+                    if self._completion_event is not None:
+                        self._completion_event.set()
+                continue
 
             batches: dict[
                 str | None, tuple[ReqContext, list[tuple[OffloadKey, int]]]

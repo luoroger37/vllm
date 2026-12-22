@@ -120,6 +120,10 @@ class ReqContext:
     def get_offload_key_position(self, key: OffloadKey) -> int | None:
         return self._offload_key_positions.get(key)
 
+    def offload_keys_at(self, end_token: int) -> Iterable[OffloadKey]:
+        """Yield all groups with a complete chunk ending at this boundary."""
+        return (k for k, end in self._offload_key_positions.items() if end == end_token)
+
 
 class LookupResult(Enum):
     """Result of OffloadingManager.lookup()."""

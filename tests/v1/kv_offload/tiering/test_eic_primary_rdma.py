@@ -348,3 +348,192 @@ def test_eic_store_event_waits_for_ack(make_tier, monkeypatch, ok):
             event = sub.recv_json()
             assert event["type"] == "L3_STORED" and event["coarse_seq_hashes"] == [333]
         assert not sub.poll(10)
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("tail_probe_min_tokens", 1),
+        ("tail_probe_min_tokens", 0),
+        ("tail_probe_min_tokens", True),
+        ("read_mode", "unknown"),
+        ("read_mode", None),
+    ],
+)
+def test_eic_read_policy_rejects_bad_options(make_tier, field, value):
+    config = dict(
+        model_id="m",
+        layout_key="layout",
+        storage_domain="pool",
+        event_endpoint="inproc://invalid",
+        index_block_size=64,
+    )
+    config[field] = value
+    with pytest.raises(ValueError, match=field):
+        make_tier(slots=32, l3_events=config)
+
+
+@pytest.mark.parametrize(
+    "mode,hint,tail,full",
+    [
+        ("optimistic", 2048, None, False),
+        ("optimistic", 0, None, True),
+        ("pessimistic", 2048, None, True),
+        ("pessimistic", 0, None, True),
+        ("tail_probe", 0, None, True),
+        ("tail_probe", 1024, None, False),
+        ("tail_probe", 2048, "hit", False),
+        ("tail_probe", 2048, "miss", True),
+        ("tail_probe", 2048, "timeout", True),
+        ("tail_probe", 2048, "failed", True),
+        ("tail_probe", 2048, "invalid", True),
+    ],
+)
+def test_eic_read_policy(make_tier, monkeypatch, mode, hint, tail, full):
+    import threading
+    from uuid import uuid4
+
+    import numpy as np
+    import zmq
+
+    from vllm.v1.kv_offload.base import LookupResult, ReqContext
+    from vllm.v1.kv_offload.tiering.base import TransferJob
+    from vllm.v1.kv_offload.tiering.l3 import L3Request, L3State
+
+    endpoint = f"inproc://{uuid4()}"
+    with zmq.Context.instance().socket(zmq.SUB) as sub:
+        sub.subscribe(b"")
+        sub.bind(endpoint)
+        tier, storage, _, crc = make_tier(
+            slots=32,
+            l3_events=dict(
+                model_id="m",
+                layout_key="layout",
+                storage_domain="pool",
+                index_block_size=64,
+                event_endpoint=endpoint,
+                read_mode=mode,
+                tail_probe_min_tokens=2048,
+            ),
+        )
+        assert not sub.poll(0)
+        payload = bytes(range(44))
+        ctx = ReqContext("p", prompt_tokens=2049)
+        state = L3Request([101, 102], hint, policy=tier._l3_pub.config.policy)
+        ctx.set_state(state)
+        keys = []
+        pages = []
+        for i in range(32):
+            raw = bytes([i])
+            keys.append(make_offload_key(raw, 8))
+            ctx.set_offload_key_position(keys[-1], (i + 1) * 64)
+            pages.append(tier._page_key(raw))
+            storage.pages[pages[-1]] = payload + crc(payload).to_bytes(4)
+        calls = []
+
+        def probe(names, option):
+            calls.append(list(names))
+            if len(calls) == 1:
+                if tail == "timeout":
+                    raise TimeoutError("SDK timed out")
+                if tail == "miss":
+                    return 5, SimpleNamespace(status_codes=[5])
+                if tail == "failed":
+                    return 2, SimpleNamespace(status_codes=[6])
+                if tail == "invalid":
+                    return 0, SimpleNamespace(status_codes=[])
+            return 0, SimpleNamespace(status_codes=[0] * len(names))
+
+        monkeypatch.setattr(storage, "mexist", probe, raising=False)
+        ready = threading.Event()
+        io = tier._lookup
+        io.notify_on_completion(ready)
+        if tail:
+            assert tier.lookup(keys[0], ctx, cached_only=True) is LookupResult.RETRY
+            assert state.probes == 0
+            assert tier.lookup(keys[0], ctx) is LookupResult.RETRY
+            assert state.state is L3State.TAIL_PROBING
+            assert ready.wait(3)
+            ready.clear()
+        active = keys[:16] if hint == 1024 else keys
+        if full:
+            assert all(tier.lookup(k, ctx) is LookupResult.RETRY for k in active)
+            assert state.state is L3State.PROBING
+            io.flush()
+            assert ready.wait(3)
+            io.drain_results()
+        assert all(tier.lookup(k, ctx) is LookupResult.HIT for k in active)
+        expected = [pages[-1:]] if tail else []
+        if full:
+            expected.append(pages)
+        assert calls == expected
+        assert state.state is L3State.LOADING
+        assert state.probes == sum(map(len, expected))
+        assert state.initial_hint == hint
+        if tail == "miss":
+            assert sub.poll(1000)
+            prune = sub.recv_json()
+            assert prune["type"] == "L3_PRUNE_FROM"
+            assert prune["broken_coarse_seq_hash"] == 102
+        assert not sub.poll(0)
+        tier.submit_load(TransferJob(1, active, np.arange(len(active)), True, ctx))
+        tier.drain_jobs()
+        (result,) = tier.get_finished_jobs()
+        assert result.success
+        if not hint:
+            assert sub.poll(1000)
+            stored = sub.recv_json()
+            assert stored["type"] == "L3_STORED"
+            assert stored["coarse_seq_hashes"] == [101, 102]
+        assert not sub.poll(10)
+        tier.on_request_finished(ctx)
+
+
+def test_expired_eic_request_does_not_consume_late_tail_miss(make_tier, monkeypatch):
+    import threading
+    from uuid import uuid4
+
+    import zmq
+
+    from vllm.v1.kv_offload.base import LookupResult, ReqContext
+    from vllm.v1.kv_offload.tiering.l3 import L3Request, L3State
+
+    endpoint = f"inproc://{uuid4()}"
+    with zmq.Context.instance().socket(zmq.SUB) as sub:
+        sub.subscribe(b"")
+        sub.bind(endpoint)
+        tier, storage, _, _ = make_tier(
+            slots=32,
+            l3_events=dict(
+                model_id="m",
+                layout_key="layout",
+                storage_domain="pool",
+                event_endpoint=endpoint,
+                index_block_size=64,
+                read_mode="tail_probe",
+                tail_probe_min_tokens=1024,
+            ),
+        )
+        assert not sub.poll(0)
+        ctx = ReqContext("expired", prompt_tokens=2049)
+        state = L3Request([100, 101], 2048, policy=tier._l3_pub.config.policy)
+        ctx.set_state(state)
+        key = make_offload_key(b"t", 8)
+        ctx.set_offload_key_position(key, 2048)
+        monkeypatch.setattr(
+            storage,
+            "mexist",
+            lambda names, option: (5, SimpleNamespace(status_codes=[5])),
+            raising=False,
+        )
+        done = threading.Event()
+        tier._lookup.notify_on_completion(done)
+        assert tier.lookup(key, ctx) is LookupResult.RETRY
+        assert done.wait(3)
+        # Expire the whole request before the scheduler consumes the result.
+        tier._read_timeout_ms = 1000
+        tier._read_deadlines[ctx.req_id] = 0.0
+        assert tier.lookup(key, ctx) is LookupResult.MISS
+        assert state.state is L3State.PROBING
+        assert not sub.poll(10)
+        tier.on_request_finished(ctx)

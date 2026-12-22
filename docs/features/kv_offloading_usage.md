@@ -260,6 +260,30 @@ commit record after the data is acknowledged. It treats missing records,
 invalid records, and payload digest failures as misses. The v2 single-group
 format remains the default. Storage identities isolate all three formats.
 
+### Indexed L3 reads
+
+Set these optional fields inside `l3_events` for EIC or directly on a
+`mockcfs` tier. They apply to prefill requests that use the L3 index.
+
+| `read_mode` | With a positive `l3_hit_hint` |
+| --- | --- |
+| `optimistic` (default) | Read the hinted prefix directly. |
+| `pessimistic` | Check existence before reading, regardless of the hint. |
+| `tail_probe` | For hints at or above `tail_probe_min_tokens`, check one final block per full-attention group. Shorter hints use the optimistic path. |
+
+`tail_probe_min_tokens` defaults to 16384 and must be a positive multiple
+of 1024. A zero hint always uses the ordinary existence check.
+
+If every tail block exists, the tier reads the hinted prefix directly.
+A confirmed tail miss invalidates that 1024-token checkpoint and falls
+back to ordinary checks. A probe error also falls back, without invalidation.
+The existing request deadline still bounds the read.
+
+An interior gap can survive the tail check. The load result determines
+the usable prefix. Only a zero-hint prefill with a positive existence
+check and a completed read can repair contiguous checkpoints. Once
+writing starts, only successful store acknowledgements advance publication.
+
 ### Filesystem (FS)
 
 The filesystem tier (`type: "fs"`) writes blocks to a filesystem directory.
