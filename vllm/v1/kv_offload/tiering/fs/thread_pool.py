@@ -187,6 +187,9 @@ class DualQueueThreadPool:
                     False, transfer_time
                 )
 
+            # A task can close over a whole transfer. Release it before
+            # announcing completion, outside the queue lock.
+            del task
             if job_finished:
                 with self._condition:
                     self._finished_q.append((state.job_id, success, total_time))

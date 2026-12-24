@@ -12,6 +12,7 @@ import mmap
 import os
 import threading
 import time
+import weakref
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -489,6 +490,23 @@ def test_store_load_roundtrip_without_o_direct(tmp_path, monkeypatch):
             assert torch.allclose(tensor[bid], expected[i])
     finally:
         tier.shutdown()
+
+
+def test_worker_releases_idle_task():
+    """The last store closure may own an entire batch of paths and offsets."""
+    pool = DualQueueThreadPool(n_read_threads=0, n_write_threads=1)
+
+    def store():
+        pass
+
+    task = weakref.ref(store)
+    try:
+        pool.enqueue_store(job_id=1, n_tasks=1, tasks=[store])
+        del store
+        pool.wait_idle()
+        assert task() is None
+    finally:
+        pool.shutdown()
 
 
 def test_wait_idle_blocks_until_tasks_complete():
