@@ -119,6 +119,9 @@ class InputBatch:
     # (cudagraph capture) batches, which run the KV-sharing layers in full.
     fast_prefill: "FastPrefillBatchMetadata | None" = None
 
+    # Only the producers have SWA before these per-request boundaries.
+    consumer_kv_starts: dict[str, int] | None = None
+
     # Set only on a PCP rank-local batch.
     pcp: "PCPBatchMetadata | None" = None
 

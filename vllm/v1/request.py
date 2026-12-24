@@ -207,6 +207,11 @@ class Request:
         # DeepSeek-V4.1 only: SWA bounded replay. The request holds no
         # sliding-window KV below this position; 0 when nothing replays.
         self.replay_start = 0
+        # Verified remote prefix that may still find its window in local DRAM.
+        self.swa_restore_end = 0
+        # Restored SWA exists only for producers. Until consumers have
+        # written a full window, their reads start at this prompt position.
+        self.consumer_kv_start = 0
 
         # The number of NaNs in logits. A value greater than 0
         # indicates that the output is corrupted

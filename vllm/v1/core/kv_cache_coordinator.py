@@ -4,6 +4,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from typing import NamedTuple
 
+from vllm import envs
 from vllm.utils.math_utils import cdiv, round_down
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
@@ -13,10 +14,14 @@ from vllm.v1.core.kv_cache_utils import (
     eagle_proof_margin,
     partial_hash_hits_enabled,
 )
+from vllm.v1.core.premix import PremixIndex
 from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
     CrossAttentionManager,
+    FullAttentionManager,
     MambaManager,
     SingleTypeKVCacheManager,
+    SlidingWindowManager,
     get_manager_for_kv_cache_spec,
 )
 from vllm.v1.kv_cache_interface import (
@@ -408,6 +413,9 @@ class KVCacheCoordinator(ABC):
             request_id: The request ID.
 
         """
+        if self.block_pool.premix is not None:
+            self.block_pool.free_blocks(reversed(self.pop_blocks_for_free(request_id)))
+            return
         for manager in self.single_type_managers:
             manager.free(request_id)
 
@@ -704,6 +712,34 @@ class HybridKVCacheCoordinator(KVCacheCoordinator):
         for manager in self.single_type_managers:
             manager.cache_hit_alignment_tokens = cache_hit_alignment_tokens
         self.verify_and_split_kv_cache_groups()
+        if envs.VLLM_PREMIX_L1 and self.block_pool.enable_caching:
+            self.enable_premix()
+
+    def enable_premix(self) -> None:
+        managers = self.single_type_managers
+        if not (
+            self.block_pool.hash_block_size == 32
+            and self.scheduler_block_size == 64
+            and len(managers) >= 9
+            and all(
+                isinstance(m, SlidingWindowManager)
+                and m.sliding_window == 128
+                and m.block_size == 32
+                for m in managers[:8]
+            )
+            and isinstance(managers[8], FullAttentionManager)
+            and managers[8].block_size == 64
+            and all(
+                not m.use_eagle and m.block_pool is self.block_pool
+                for m in managers[:9]
+            )
+            and all(isinstance(m, CircularBufferManager) for m in managers[9:])
+        ):
+            raise ValueError(
+                "VLLM_PREMIX_L1 requires eight SWA-32 groups (window 128) "
+                "and MLA-64 in group 8 without EAGLE block drop"
+            )
+        self.block_pool.premix = PremixIndex()
 
     @property
     def _cache_hit_alignment_tokens(self) -> int:

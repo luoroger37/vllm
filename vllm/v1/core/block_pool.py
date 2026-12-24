@@ -28,6 +28,7 @@ from vllm.v1.core.kv_cache_utils import (
     resolve_block_hashes,
     to_event_extra_keys,
 )
+from vllm.v1.core.premix import PremixIndex
 from vllm.v1.request import Request
 
 logger = init_logger(__name__)
@@ -167,6 +168,7 @@ class BlockPool:
         medium: str = MEDIUM_GPU,
     ):
         assert isinstance(num_gpu_blocks, int) and num_gpu_blocks > 0
+        self.premix: PremixIndex | None = None
         self.num_gpu_blocks = num_gpu_blocks
         self.medium = medium
         self.enable_caching = enable_caching
@@ -303,6 +305,15 @@ class BlockPool:
             )
             if new_hashes is not None:
                 new_hashes.append(maybe_convert_block_hash(block_hash))
+
+        if self.premix is not None and kv_cache_group_id in (7, 8):
+            self.premix.register(
+                self,
+                request.block_hashes,
+                kv_cache_group_id,
+                num_cached_blocks,
+                num_full_blocks,
+            )
 
         if self.enable_kv_cache_events:
             if num_cached_blocks == 0:
@@ -786,6 +797,14 @@ class BlockPool:
             # The block doesn't have hash, eviction is not needed
             return False
 
+        if self.premix is not None:
+            evicted_hashes = [
+                k
+                for k in evicted_hashes
+                if self.cached_block_hash_to_block.get_one_block(k) is None
+            ]
+            for k in evicted_hashes:
+                self.premix.evicted(self, k)
         self._emit_block_removed_events(evicted_hashes)
         return True
 
@@ -805,6 +824,8 @@ class BlockPool:
             # candidate), so remove it.
             if block.ref_cnt == 0:
                 self.free_block_queue.remove(block)
+            if self.premix is not None and block.block_hash is not None:
+                self.premix.touch(block.block_hash)
             block.ref_cnt += 1
             if self.metrics_collector:
                 self.metrics_collector.on_block_accessed(block)
@@ -844,7 +865,11 @@ class BlockPool:
         # Blocks to reuse first are prepended to the front of the free queue.
         self.free_block_queue.prepend_n(blocks_to_evict_first)
         # Blocks to reuse last are appended to the end of the free queue.
+        if self.premix is not None:
+            blocks_to_evict_last.sort(key=self.premix.priority)
         self.free_block_queue.append_n(blocks_to_evict_last)
+        if self.premix is not None:
+            self.premix.released(self, blocks_to_evict_last)
         for pool, blocks in other_pools.items():
             pool.free_blocks(blocks)
 
@@ -890,6 +915,8 @@ class BlockPool:
         # Remove all hashes so that no new blocks will hit.
         self.cached_block_hash_to_block = BlockHashToBlockMap()
         self.cached_block_hashes_by_block.clear()
+        if self.premix is not None:
+            self.premix = PremixIndex()
         if self._reuse_watchers:
             self._notify_reuse(
                 [self.blocks[block_id] for block_id in list(self._reuse_watchers)]

@@ -193,6 +193,8 @@ if TYPE_CHECKING:
     VLLM_MARLIN_INPUT_DTYPE: Literal["int8", "fp8"] | None = None
     VLLM_HUMMING_ONLINE_QUANT_CONFIG: dict[str, Any] | None = None
     VLLM_HUMMING_INPUT_QUANT_CONFIG: dict[str, Any] | None = None
+    VLLM_PREMIX_L1: bool = False
+    VLLM_SWA_HOST_SLOTS: int = 0
     VLLM_HUMMING_BATCH_INVARIANT: bool = False
     VLLM_HUMMING_USE_F16_ACCUM: bool = False
     VLLM_HUMMING_MOE_GEMM_TYPE: Literal["indexed", "grouped", "auto"] | None = None
@@ -1585,6 +1587,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_HUMMING_INPUT_QUANT_CONFIG": lambda: maybe_convert_json_str_or_file(
         os.environ.get("VLLM_HUMMING_INPUT_QUANT_CONFIG", None)
     ),
+    "VLLM_PREMIX_L1": lambda: bool(int(os.getenv("VLLM_PREMIX_L1", "0"))),
+    "VLLM_SWA_HOST_SLOTS": lambda: int(os.getenv("VLLM_SWA_HOST_SLOTS", "0")),
     # Request invariant Humming GEMMs independently of global operator overrides.
     "VLLM_HUMMING_BATCH_INVARIANT": lambda: bool(
         int(os.getenv("VLLM_HUMMING_BATCH_INVARIANT", "0"))

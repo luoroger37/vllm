@@ -9,6 +9,7 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 
+from vllm import envs
 from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.distributed.parallel_state import get_dp_group, get_pcp_group, get_pp_group
@@ -138,7 +139,9 @@ def _gather_replay_batch_kernel(
     # A trimmed request holds no replay-layer window KV below its kept rows.
     kv_start = tl.load(replay_start_ptr + req)
     if kept_end - kept_begin < end - begin:
-        kv_start = tl.maximum(kv_start, tl.load(seq_lens_ptr + req) - window)
+        # A PCP slice may hold fewer rows than the global replay window.
+        span = tl.maximum(window, kept_end - kept_begin)
+        kv_start = tl.maximum(kv_start, tl.load(seq_lens_ptr + req) - span)
     tl.store(kept_kv_start_ptr + req, kv_start)
 
     first_row = end - (kept_end - kept_begin)
@@ -282,6 +285,10 @@ class DeepseekV41ModelState(DefaultModelState):
             self._kept_kv_start = torch.zeros(
                 max_local_reqs, dtype=torch.int32, device=device
             )
+            self._consumer_groups: list[list[AttentionGroup]] | None = None
+            # Shared by the target and DSpark, whose query graph runs in
+            # target request order, including incomplete prompt chunks.
+            self.consumer_kv_start = torch.zeros_like(self._replay_start)
             # The replay layers' and the first one's SWA attention groups.
             self._replay_attn_groups: (
                 tuple[list[list[AttentionGroup]], list[list[AttentionGroup]]] | None
@@ -460,6 +467,22 @@ class DeepseekV41ModelState(DefaultModelState):
         )
         if self.decoder_replay_layers is not None:
             assert replay_start is not None
+            layers = self.decoder_replay_layers
+            # Producer KV includes the saved tail. Consumer KV starts
+            # at the restore boundary, across as many fragments as needed.
+            bounds = input_batch.consumer_kv_starts
+            decoder_start = replay_start
+            if bounds or envs.VLLM_SWA_HOST_SLOTS:
+                decoder_start = self.consumer_kv_start[:num_reqs]
+                if bounds:
+                    starts = replay_start_np.copy()
+                    for i, rid in enumerate(input_batch.req_ids[:num_reqs]):
+                        if rid in bounds:
+                            starts[i] = bounds[rid]
+                    self._replay_start_staging.copy_to_gpu(starts, out=decoder_start)
+                else:
+                    decoder_start.copy_(replay_start)
+                self.consumer_kv_start[num_reqs:].zero_()
             self._prepare_replay_batch(
                 input_batch,
                 cudagraph_mode,
@@ -468,7 +491,38 @@ class DeepseekV41ModelState(DefaultModelState):
                 attn_groups,
                 kv_cache_config,
                 replay_start,
+                decoder_start=decoder_start,
             )
+            # A fragment may use a small PIECEWISE bucket or even a
+            # one-token FULL graph. Capture and replay must always bind the
+            # same distinct metadata buffers for the two sets of layers.
+            graph = cudagraph_mode != CUDAGraphMode.NONE and envs.VLLM_SWA_HOST_SLOTS
+            if layers.replay_batch is None and (bounds or graph):
+                if self._consumer_groups is None:
+                    self._consumer_names = {
+                        name
+                        for group in kv_cache_config.kv_cache_groups
+                        if group.kv_cache_spec.prefix_replay_tokens
+                        for name in group.layer_names
+                        if name in layers.metadata_prefixes
+                        and name != layers.first_swa_prefix
+                    }
+                    self._consumer_groups = self._copy_attn_groups(
+                        attn_groups, self._consumer_names
+                    )
+                consumers = super().prepare_attn(
+                    input_batch,
+                    cudagraph_mode,
+                    block_tables,
+                    slot_mappings,
+                    self._consumer_groups,
+                    kv_cache_config,
+                    for_capture=for_capture,
+                    ubatch_idx=ubatch_idx,
+                    model_specific_attn_metadata=ReplayAttnMetadata(decoder_start),
+                )
+                for name in self._consumer_names:
+                    attn_metadata[name] = consumers[name]
         return attn_metadata
 
     def _upload_replay_start(self, values: np.ndarray, num_reqs: int) -> torch.Tensor:
@@ -536,6 +590,8 @@ class DeepseekV41ModelState(DefaultModelState):
         kv_cache_config: KVCacheConfig,
         replay_start: torch.Tensor,
         capture_desc: BatchExecutionDescriptor | None = None,
+        *,
+        decoder_start: torch.Tensor | None = None,
     ) -> None:
         """Set the replay layers' batch for this forward, or none. Eager steps trim;
         captures and PIECEWISE graphs at the trim threshold or above break out to a
@@ -626,7 +682,7 @@ class DeepseekV41ModelState(DefaultModelState):
         if not needs_replay_batch:
             return
 
-        kept_replay_start = replay_start
+        kept_replay_start = replay_start if decoder_start is None else decoder_start
         if kv_start is not None:
             kept_replay_start = torch.maximum(
                 replay_start, self._pcp_replay_start.copy_to_gpu(kv_start)

@@ -575,7 +575,8 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
         )
         self.decode_swa_indices_noncausal: torch.Tensor | None = None
         self._max_tokens = max_tokens
-        # replay_start when no group replays: no lower bound.
+        # Draft builders can bind the target's live bounds even at graph capture.
+        self.draft_kv_start: torch.Tensor | None = None
         self.no_replay_start = torch.zeros(
             self.vllm_config.scheduler_config.max_num_seqs + 1,
             dtype=torch.int32,
@@ -623,8 +624,9 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
 
         is_valid_token = self.is_valid_token[: slot_mapping.shape[0]]
         torch.ge(slot_mapping, 0, out=is_valid_token)
-        if replay_start is None:
-            # Graph captures build without it; their dummy batches replay nothing.
+        if self.draft_kv_start is not None:
+            replay_start = self.draft_kv_start
+        elif replay_start is None:
             replay_start = self.no_replay_start
 
         non_causal = not common_attn_metadata.causal
@@ -648,8 +650,6 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
                         device=self.device,
                     )
                 decode_swa_indices = self.decode_swa_indices_noncausal
-                # No replay_start: decode rows sit above the hit, so a
-                # request's replayed window never reaches them.
                 _COMPUTE_DSPARK_NONCAUSAL_SWA_INDICES_KERNEL(
                     decode_swa_indices,
                     self.decode_swa_lens,
@@ -661,6 +661,7 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
                     is_valid_token,
                     block_table,
                     self.block_size,
+                    replay_start,
                     num_tokens=num_decode_tokens,
                     token_offset=0,
                 )
@@ -879,6 +880,7 @@ class DeepseekSparseSWAMetadataBuilder(AttentionMetadataBuilder):
                 metadata.is_valid_token,
                 metadata.block_table,
                 self.block_size,
+                metadata.replay_start,
                 num_tokens=num_tokens,
                 token_offset=0,
             )
@@ -1262,6 +1264,7 @@ class ComputeDSparkNoncausalSWAIndicesKernel(
         block_table_ptr,
         block_table_stride,
         block_size,
+        replay_start_ptr,
         token_offset,
         TRITON_BLOCK_SIZE: tl.constexpr,
     ):
@@ -1295,7 +1298,10 @@ class ComputeDSparkNoncausalSWAIndicesKernel(
         prefix_len = seq_len - query_len
 
         # Block-anchored window (shared by every token in the block) + full block.
-        start_pos = tl.maximum(prefix_len - window_size, 0)
+        # Partial prefill may have produced less than a full window.
+        start_pos = tl.maximum(
+            prefix_len - window_size, tl.load(replay_start_ptr + req_idx)
+        )
         end_pos = seq_len
 
         swa_len = end_pos - start_pos
@@ -1360,6 +1366,7 @@ class ComputeDSparkNoncausalSWAIndicesKernel(
             is_valid_token=TritonWarmupTensor(torch.bool),
             block_table=TritonWarmupTensor(torch.int32, shape=(1, 1), strides=(1, 1)),
             block_size=compile_key.block_size,
+            replay_start=int32_ptr,
             num_tokens=1,
             token_offset=0,
         )
@@ -1377,6 +1384,7 @@ class ComputeDSparkNoncausalSWAIndicesKernel(
         is_valid_token: torch.Tensor,
         block_table: torch.Tensor,
         block_size: int,
+        replay_start: torch.Tensor,
         *,
         num_tokens: int,
         token_offset: int,
