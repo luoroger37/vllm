@@ -770,8 +770,7 @@ class PullReqMeta:
     expire_time: float = float("inf")
     # Designed for one D pairing to multiple P
     pull_tasks_count: int = 0
-    # Set once any worker reports a failure, so a success from another worker
-    # for the same request is not counted afterwards.
+    # Report the first failure once, but wait for every peer before reuse.
     failed: bool = False
     block_ranges: _GroupBlockRanges | None = None
 
@@ -1732,9 +1731,8 @@ class MooncakeConnectorWorker:
             if self.sender_loop.is_running():
                 self.sender_loop.call_soon_threadsafe(self.sender_loop.stop)
                 self._sender_listener_t.join()
-            if should_launch_bootstrap_server(self.vllm_config) and hasattr(
-                self, "bootstrap_server"
-            ):
+            # Process groups may already be gone when the worker is destroyed.
+            if hasattr(self, "bootstrap_server"):
                 self.bootstrap_server.shutdown()
         if not self.is_kv_producer and self.receiver_loop.is_running():
             self.receiver_loop.call_soon_threadsafe(self.receiver_loop.stop)
@@ -3086,6 +3084,8 @@ class MooncakeConnectorWorker:
         worker_addr: str,
         pull_metas: dict[ReqId, PullReqMeta],
     ):
+        # Each peer owns its outstanding IDs. The counters are shared.
+        pull_metas = pull_metas.copy()
         req_ids = set(pull_metas)
         metadata = MooncakeXferMetadata(
             remote_hostname=self.hostname,
@@ -3144,12 +3144,26 @@ class MooncakeConnectorWorker:
                         return
                     self.process_pulling_result(response, pull_metas)
                     if response.status == MooncakeXferResponseStatus.FINISH:
+                        # Older producers can omit expired requests.
+                        if pull_metas:
+                            self._handle_failed_recv(
+                                pull_metas,
+                                list(pull_metas),
+                                "peer finished without reporting a transfer result",
+                            )
                         break
         except zmq.ContextTerminated:
             logger.debug("ZMQ context terminated, exiting Mooncake receiver thread.")
         except Exception as e:
             self._handle_failed_recv(pull_metas, req_ids, f"transfer failed: {e}")
             return
+
+    def _complete_pull_task(self, pull_meta: PullReqMeta) -> None:
+        # Bootstrap failure has no peer tasks to settle.
+        if pull_meta.pull_tasks_count:
+            pull_meta.pull_tasks_count -= 1
+        if pull_meta.pull_tasks_count == 0 and pull_meta.awaiting_kvs:
+            self.finished_recving_reqs.add(pull_meta.d_req_id)
 
     def _handle_failed_recv(
         self,
@@ -3160,8 +3174,11 @@ class MooncakeConnectorWorker:
         """Report a failed remote KV load so the scheduler can fail or recompute it."""
         failed: list[ReqId] = []
         for req_id in req_ids:
-            pull_meta = pull_metas.get(req_id)
-            if pull_meta is None or pull_meta.failed:
+            pull_meta = pull_metas.pop(req_id, None)
+            if pull_meta is None:
+                continue
+            self._complete_pull_task(pull_meta)
+            if pull_meta.failed:
                 continue
             pull_meta.failed = True
             failed.append(req_id)
@@ -3170,17 +3187,11 @@ class MooncakeConnectorWorker:
             if not pull_meta.awaiting_kvs:
                 continue
             invalid = {b for group in pull_meta.local_block_ids for b in group}
-            if not invalid:
-                # A parked request without a block-level recovery target must
-                # fail by request ID. Notification-only pulls were gated above.
-                self._failed_recv_reqs.put(pull_meta.d_req_id)
-                self.finished_recving_reqs.add(pull_meta.d_req_id)
-                continue
-            if self._is_hma_required:
+            # A parked request without a recovery block must fail by ID.
+            if self._is_hma_required or not invalid:
                 self._failed_recv_reqs.put(pull_meta.d_req_id)
             else:
                 self._invalid_block_ids.put(invalid)
-            self.finished_recving_reqs.add(pull_meta.d_req_id)
 
         if failed:
             logger.error("pulling kv_caches for %s failed: %s", failed, reason)
@@ -3200,11 +3211,14 @@ class MooncakeConnectorWorker:
         response: MooncakeXferResponse,
         pull_metas: dict[ReqId, PullReqMeta],
     ):
-        ok_reqs: list[ReqId] = response.ok_reqs or []
+        if response.err_reqs:
+            self._handle_failed_recv(
+                pull_metas, response.err_reqs, response.err_msg or "unknown error"
+            )
 
-        for req_id in ok_reqs:
-            pull_meta = pull_metas[req_id]
-            if pull_meta.failed:
+        for req_id in response.ok_reqs or ():
+            pull_meta = pull_metas.get(req_id)
+            if pull_meta is None:
                 continue
             if pull_meta.block_ranges is not None and not response.block_ranges_applied:
                 self._handle_failed_recv(
@@ -3212,19 +3226,11 @@ class MooncakeConnectorWorker:
                     {req_id},
                     "Producer did not acknowledge logical page ranges",
                 )
-                continue
-            # No race because we are in async loop.
-            pull_meta.pull_tasks_count -= 1
-            if pull_meta.pull_tasks_count == 0 and pull_meta.awaiting_kvs:
-                self.finished_recving_reqs.add(pull_meta.d_req_id)
+            else:
+                self._complete_pull_task(pull_metas.pop(req_id))
 
-        if ok_reqs:
-            logger.debug("pulling kv_caches for %s finished", ok_reqs)
-
-        if response.err_reqs:
-            self._handle_failed_recv(
-                pull_metas, response.err_reqs, response.err_msg or "unknown error"
-            )
+        if response.ok_reqs:
+            logger.debug("pulling kv_caches for %s finished", response.ok_reqs)
 
     async def _connect_to_prefiller_bootstrap(self, remote_bootstrap_addr: str):
         url = remote_bootstrap_addr + "/query"

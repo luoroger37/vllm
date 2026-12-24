@@ -1562,15 +1562,18 @@ async def test_kv_producer(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("local_block_ids", "expected_finished"),
+    ("local_block_ids", "awaiting_kvs", "expected_finished"),
     [
-        ([], set()),
-        ([[]], set()),
-        ([[100]], {"d-req-1"}),
+        ([], False, set()),
+        ([[]], False, set()),
+        ([[100]], True, {"d-req-1"}),
+        ([[]], True, {"d-req-1"}),
+        ([[100]], False, set()),
     ],
 )
-def test_pull_completion_requires_local_blocks(
+def test_pull_completion_requires_parked_request(
     local_block_ids: list[list[int]],
+    awaiting_kvs: bool,
     expected_finished: set[str],
 ):
     worker = MooncakeConnectorWorker.__new__(MooncakeConnectorWorker)
@@ -1580,6 +1583,7 @@ def test_pull_completion_requires_local_blocks(
         d_req_id="d-req-1",
         transfer_id="xfer-req-1",
         local_block_ids=local_block_ids,
+        awaiting_kvs=awaiting_kvs,
         remote_engine_id="p-engine",
         remote_bootstrap_addr="http://bootstrap:33333",
         pull_tasks_count=1,
@@ -1652,8 +1656,11 @@ async def test_peer_failure_only_settles_its_pending_requests(terminal):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("first_peer_succeeds", [True, False])
-async def test_expired_peer_finish_settles_pending_receive(first_peer_succeeds):
-    """An expired peer's omitted result must not strand the decoder's blocks."""
+@pytest.mark.parametrize("legacy_empty_finish", [False, True])
+async def test_expired_peer_finish_settles_pending_receive(
+    first_peer_succeeds, legacy_empty_finish
+):
+    """Settle both explicit expiration errors and legacy empty final replies."""
     config = _make_test_kv_cache_config()
     with mooncake_register_worker(config, kv_role="kv_producer") as (producer, _):
         try:
@@ -1698,7 +1705,11 @@ async def test_expired_peer_finish_settles_pending_receive(first_peer_succeeds):
             response = producer._xfer_resp_decoder.decode(payload)
             assert response.status == MooncakeXferResponseStatus.FINISH
             assert not response.ok_reqs
-            assert not response.err_reqs
+            assert response.err_reqs == ["d-req-1"]
+            if legacy_empty_finish:
+                payload = producer._encoder.encode(
+                    MooncakeXferResponse(status=MooncakeXferResponseStatus.FINISH)
+                )
         finally:
             producer.shutdown()
             producer.is_kv_consumer = True
