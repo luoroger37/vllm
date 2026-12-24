@@ -49,6 +49,11 @@ class KVEventsConfig:
     this topic to receive events.
     """
 
+    routing_gpu_group: int | None = None
+    """Publish one GPU group to flat prefix routers for hybrid layouts.
+    Other groups and connector events stay local. None publishes all events.
+    """
+
     def __post_init__(self):
         if self.publisher is None:
             self.publisher = "zmq" if self.enable_kv_cache_events else "null"
