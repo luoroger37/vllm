@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
+from vllm import envs
 from vllm.utils.platform_utils import num_compute_units
 
 if TYPE_CHECKING:
@@ -95,6 +96,11 @@ _EXPORTS: dict[str, str] = {
     "GptOssMxfp4WeightSchema": "humming.schema:GptOssMxfp4WeightSchema",
     "GPTQWeightSchema": "humming.schema:GPTQWeightSchema",
 }
+
+
+def humming_batch_invariant() -> bool:
+    """Keep tuning and execution on the same Humming reduction policy."""
+    return envs.VLLM_BATCH_INVARIANT or envs.VLLM_HUMMING_BATCH_INVARIANT
 
 
 def create_humming_locks(device: torch.device | str) -> torch.Tensor:

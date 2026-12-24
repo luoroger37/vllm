@@ -354,7 +354,7 @@ class KernelConfig:
     - "persistent": Use vLLM's persistent_topk kernel
     - "per_row": Use vLLM's top_k_per_row_decode kernel
     - "flashinfer": Use FlashInfer's top_k_ragged_transform kernel
-    - "torch": Use a plain torch.topk implementation (debug reference)
+    - "torch": Use ordered torch.topk for both prefill and decode (debug reference)
     - "aiter": Use AITER's top_k_per_row_decode kernel (ROCm gfx950 only,
       requires VLLM_ROCM_USE_AITER)
 

@@ -32,6 +32,7 @@ from vllm.model_executor.kernels.attention.dsa.candidate_blocks import (
 from vllm.model_executor.layers.indexer_topk import (
     RADIX_TOPK_WORKSPACE_SIZE,
     get_indexer_topk,
+    torch_row_topk,
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     get_fp8_min_max,
@@ -846,7 +847,9 @@ def sparse_attn_indexer(
                             candidate_block_size,
                             in_range_only=True,
                         )
-                if not flashinfer_fused:
+                if topk_backend == "torch":
+                    torch_row_topk(logits, row_ends, topk_indices, row_starts)
+                elif not flashinfer_fused:
                     ops.top_k_per_row_prefill(
                         logits,
                         (

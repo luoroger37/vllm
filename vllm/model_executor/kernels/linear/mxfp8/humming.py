@@ -12,7 +12,7 @@ from vllm.model_executor.layers.quantization.utils.humming import (
 )
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 from vllm.platforms import current_platform
-from vllm.utils.humming import create_humming_locks
+from vllm.utils.humming import create_humming_locks, humming_batch_invariant
 from vllm.utils.import_utils import has_humming
 
 from .Mxfp8LinearKernel import Mxfp8LinearKernel, Mxfp8LinearLayerConfig
@@ -131,7 +131,10 @@ class HummingMxfp8BmmLinearKernel(HummingMxfp8LinearKernel):
         )
         for name, tensor in tensors.items():
             replace_parameter(layer, name, tensor)
-        self.compute_config = {"gemm_type": GemmType.GROUPED_CONTIGUOUS.value}
+        self.compute_config = {
+            "gemm_type": GemmType.GROUPED_CONTIGUOUS.value,
+            "use_batch_invariant": humming_batch_invariant(),
+        }
         self.locks = create_humming_locks(weight.device)
         self.group_ids = torch.arange(
             groups + 1, device=weight.device, dtype=torch.int32
