@@ -719,3 +719,117 @@ def test_register_kv_caches_uniform_type(backend):
     assert layer_b_mapping is not None
     assert layer_a_mapping.parallelism_agnostic
     assert not layer_b_mapping.parallelism_agnostic
+
+
+def test_expedited_load_fences_deferred_stores():
+    from vllm.v1.kv_offload.cpu.store_gate import StoreGate
+
+    worker, _ = _make_worker(KVCacheConfig(0, [], []))
+    gate = worker.store_gate = StoreGate()
+    seen = []
+    for name in ("submit_load", "wait", "submit_store"):
+        getattr(worker.worker, name).side_effect = (
+            lambda *_, op=name, **kw: seen.append((op, gate.high_prio_io_inflight))
+            or True
+        )
+    worker.prepare_store_kv(_store_metadata(7))
+    worker.handle_preemptions(_empty_metadata())
+    assert not seen
+    worker.start_kv_transfers(_load_metadata(8, sync=True))
+    assert seen == [("submit_load", 1), ("wait", 1), ("submit_store", 0)]
+
+
+def test_gated_flush_cancels_unsubmitted_and_fences_running_dma():
+    from vllm.v1.kv_offload.cpu.gpu_worker import CPUOffloadingWorker
+    from vllm.v1.kv_offload.cpu.store_gate import StoreGate
+
+    worker, _ = _make_worker(KVCacheConfig(0, [], []))
+    worker.worker = io = MagicMock(spec=CPUOffloadingWorker)
+    worker.store_gate = StoreGate()
+    worker.prepare_store_kv(_store_metadata(4))
+    meta = _store_metadata(5)
+    meta.jobs_to_flush = {3, 4, 5}
+    worker.handle_preemptions(meta)
+    io.cancel_stores.assert_called_once_with({3, 4, 5})
+    io.wait.assert_called_once_with({3, 4, 5})
+    io.get_finished.return_value = [TransferResult(3, False, cancelled=True)]
+    worker.start_kv_transfers(meta)
+    worker.prepare_store_kv(meta)
+    worker.get_finished(set())
+    ack = worker.build_connector_worker_meta()
+    assert ack is not None and ack.cancelled_stores == {3, 4, 5}
+    assert ack.completed_jobs == {3: 1, 4: 1, 5: 1}
+    io.submit_store.assert_not_called()
+
+
+def test_gated_chunks_preserve_partial_cpu_page_offsets():
+    from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
+    from vllm.v1.kv_offload.cpu.store_gate import store_chunks
+
+    src = GPULoadStoreSpec(list(range(7)), [5, 0, 2], [3, 0, 8])
+    dst = CPULoadStoreSpec([10, 11, 12])
+    assert [
+        (g.block_ids.tolist(), c.block_ids.tolist(), g.group_sizes, g.block_indices)
+        for g, c in store_chunks(src, dst, 4, 3)
+    ] == [
+        ([0, 1, 2], [10, 11], [3, 0, 0], [3, 0, 8]),
+        ([3, 4], [11], [2, 0, 0], [6, 0, 8]),
+        ([5, 6], [12], [0, 0, 2], [3, 0, 8]),
+    ]
+
+
+@pytest.mark.parametrize("action", ["resume", "timeout", "flush"])
+def test_gated_transfer_yields_between_slices(action, monkeypatch):
+    from threading import Event
+
+    from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
+    from vllm.v1.kv_offload.cpu.store_gate import GatedStores, StoreGate
+
+    gate = StoreGate(
+        chunk_blocks=1, store_max_defer_ms=0 if action == "timeout" else 2000
+    )
+    handler = MagicMock(dst_blocks_per_chunk=1)
+    first, release, blocked = Event(), Event(), Event()
+    copied = []
+
+    def copy(job, gpu, cpu, *, producer):
+        copied.extend(gpu.block_ids.tolist())
+        first.set()
+        assert release.wait(3)
+        return True
+
+    handler.transfer_async.side_effect = copy
+    handler.get_finished.return_value = [TransferResult(9, True, 64, 0.001)]
+    stores = GatedStores(handler, gate)
+    # Keep the real queue and condition. Only replace the CUDA context.
+    monkeypatch.setattr(stores, "_copy", stores._run)
+    monkeypatch.setattr(torch.cuda, "current_stream", MagicMock())
+    wait_for = gate.condition.wait_for
+
+    def signal(*args, **kwargs):
+        blocked.set()
+        return wait_for(*args, **kwargs)
+
+    monkeypatch.setattr(gate.condition, "wait_for", signal)
+    try:
+        stores.transfer_async(
+            9, GPULoadStoreSpec([1, 2], [2], [0]), CPULoadStoreSpec([7, 8])
+        )
+        assert first.wait(3)
+        with gate.priority(), gate.priority():
+            release.set()
+            assert blocked.wait(3)
+            assert copied == [1]
+            if action == "flush":
+                stores.cancel({9})
+            if action != "resume":
+                stores.pending[9][1].result(timeout=2)
+        result = stores.pending[9][1].result(timeout=3)
+        assert result.cancelled == (action != "resume")
+        assert copied == ([1, 2] if action == "resume" else [1])
+        assert gate.high_prio_io_inflight == 0
+        assert stores.get_finished() == [result]
+        assert stores.get_finished() == []
+    finally:
+        release.set()
+        stores.shutdown()

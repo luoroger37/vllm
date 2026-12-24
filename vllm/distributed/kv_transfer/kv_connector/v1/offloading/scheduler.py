@@ -25,6 +25,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.events import (
     OffloadingEventGroupSpec,
     OffloadingEventsTracker,
     get_offloading_event_group_spec,
+    l3_prefill_request,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     OffloadingConnectorStats,
@@ -60,6 +61,7 @@ from vllm.v1.kv_offload.base import (
     TierMatcher,
     make_offload_key,
 )
+from vllm.v1.kv_offload.tiering.l3 import L3ReadPolicy
 from vllm.v1.kv_offload.tiering.manager import TieringOffloadingManager
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput
@@ -92,6 +94,7 @@ class TransferJobStatus:
     deferred_fence_block_ids: list[int] | None = None
     # Store source blocks fenced when the transfer is created.
     fenced_block_ids: list[int] | None = None
+    cancelled: bool = False
 
 
 class GroupOffloadConfig(NamedTuple):
@@ -563,6 +566,17 @@ class OffloadingConnectorScheduler:
         vllm_config: VllmConfig,
         kv_cache_config: KVCacheConfig,
     ):
+        tiers = spec.extra_config.get("secondary_tiers") or ()
+        # A request has a single hint and a single confirmation cursor.
+        indexed = [
+            tier["l3_events"]
+            for tier in tiers
+            if tier["type"] == "eic" and tier.get("l3_events") is not None
+        ]
+        if len(indexed) > 1:
+            raise ValueError("Only one L3 event domain per scheduler is supported")
+        self._l3_policy = L3ReadPolicy.parse(indexed[0] if indexed else {})
+        self._eic_l3_page = indexed[0]["index_block_size"] if indexed else None
         self.config = SchedulerOffloadConfig.from_spec(
             spec, vllm_config, kv_cache_config
         )
@@ -577,6 +591,9 @@ class OffloadingConnectorScheduler:
             default=0,
         )
         self.manager: OffloadingManager = spec.get_manager()
+        self._tiering_manager = (
+            self.manager if isinstance(self.manager, TieringOffloadingManager) else None
+        )
         groups = self.config.kv_group_configs
         single_full_attention_group = (
             len(groups) == 1
@@ -826,6 +843,8 @@ class OffloadingConnectorScheduler:
                     # async lookups (until a miss is detected).
                     defer_lookup = True
                     retry = True
+                case LookupResult.WAIT_BUDGET:
+                    return None
                 case LookupResult.MISS:
                     probed = local_idx
                     break
@@ -866,6 +885,8 @@ class OffloadingConnectorScheduler:
                     consecutive_hits = 0
                     pending_in_window = False
                     required_window = sliding_window_size
+                case LookupResult.WAIT_BUDGET:
+                    return None
                 case LookupResult.MISS:
                     consecutive_hits = 0
                     # This gap rules out the incomplete window to its right.
@@ -1157,6 +1178,8 @@ class OffloadingConnectorScheduler:
                     unconfirmed_bridge_keys.append((group_config, key))
             for _, key in unconfirmed_bridge_keys:
                 result = self.manager.lookup(key, req_status.req_context)
+                if result is LookupResult.WAIT_BUDGET:
+                    return None
                 if result is LookupResult.MISS:
                     max_boundary = bridge_boundary - tokens_per_hash
                     break
@@ -1176,6 +1199,10 @@ class OffloadingConnectorScheduler:
                         )
                 req_status.partial_tail_boundary = boundary
                 return boundary - local_tokens
+            if boundary_pending and self._waiting_for_read_credit(
+                req_status.req_context
+            ):
+                return None
             pending |= boundary_pending
 
         if pending and complete_hit == 0:
@@ -1212,6 +1239,8 @@ class OffloadingConnectorScheduler:
                 req, group_config.group_idx, key_tokens, req_context
             )
             result = self.manager.lookup(key, req_context)
+            if result is LookupResult.WAIT_BUDGET:
+                return False, True
             if result is LookupResult.MISS:
                 return False, pending
             pending |= result is not LookupResult.HIT
@@ -1228,6 +1257,12 @@ class OffloadingConnectorScheduler:
     def on_new_request(self, request: Request) -> None:
         """Called when a new request is added to the scheduler."""
         req_context = _create_req_context(request)
+        if self._eic_l3_page is not None and not (request.kv_transfer_params or {}).get(
+            "do_remote_prefill"
+        ):
+            req_context.set_state(
+                l3_prefill_request(request, self._eic_l3_page, policy=self._l3_policy)
+            )
         with self._manager_locked():
             offloading_context = self.manager.on_new_request(req_context)
         req_status = RequestOffloadState(
@@ -1237,6 +1272,10 @@ class OffloadingConnectorScheduler:
             offloading_context=offloading_context,
         )
         self._req_status[request.request_id] = req_status
+
+    def _waiting_for_read_credit(self, context: ReqContext) -> bool:
+        manager = self._tiering_manager
+        return manager is not None and manager.waiting_for_read_credit(context)
 
     def get_num_new_matched_tokens(
         self,
@@ -1282,6 +1321,9 @@ class OffloadingConnectorScheduler:
                 "Delaying request %s since it still has in-flight transfers",
                 request.request_id,
             )
+            return None, False
+
+        if self._waiting_for_read_credit(req_status.req_context):
             return None, False
 
         req_status.update_offload_keys()
@@ -2318,6 +2360,7 @@ class OffloadingConnectorScheduler:
                 )
                 continue
             job_status = self._jobs[job_id]
+            job_status.cancelled |= job_id in meta.cancelled_stores
             job_status.pending_count -= count
             if job_status.pending_count > 0:
                 continue
@@ -2325,7 +2368,12 @@ class OffloadingConnectorScheduler:
 
             req_status = self._req_status[job_status.req_id]
             if job_status.is_store:
-                self.manager.complete_store(job_status.keys, req_status.req_context)
+                if job_status.cancelled:
+                    self.manager.complete_store(
+                        job_status.keys, req_status.req_context, success=False
+                    )
+                else:
+                    self.manager.complete_store(job_status.keys, req_status.req_context)
             else:
                 self.manager.complete_load(job_status.keys, req_status.req_context)
                 if self._chunks_being_loaded:

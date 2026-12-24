@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections import defaultdict
+from contextlib import nullcontext
 from dataclasses import replace
 
 import torch
@@ -34,12 +35,15 @@ from vllm.v1.kv_offload.base import (
     OffloadingSpec,
     OffloadingWorker,
 )
+from vllm.v1.kv_offload.cpu.store_gate import StoreGate
 
 logger = init_logger(__name__)
 
 
 class OffloadingConnectorWorker:
     """Implementation of Worker side methods."""
+
+    store_gate: StoreGate | None = None
 
     def __init__(
         self,
@@ -67,6 +71,11 @@ class OffloadingConnectorWorker:
 
     def _init_worker(self, kv_caches: CanonicalKVCaches) -> None:
         self.worker = self.spec.get_worker(kv_caches)
+        if self.store_gate is not None:
+            from vllm.v1.kv_offload.cpu.gpu_worker import CPUOffloadingWorker
+
+            assert isinstance(self.worker, CPUOffloadingWorker)
+            self.worker.enable_store_gate(self.store_gate)
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
         kv_cache_config = self.kv_cache_config
@@ -219,6 +228,28 @@ class OffloadingConnectorWorker:
     def handle_preemptions(self, kv_connector_metadata: OffloadingConnectorMetadata):
         assert self.worker is not None
 
+        if self.store_gate is not None:
+            flush = kv_connector_metadata.jobs_to_flush
+            if flush:
+                from vllm.v1.kv_offload.cpu.gpu_worker import CPUOffloadingWorker
+
+                # Never launch a new DMA just to reclaim its source page.
+                pending = {x[0] for x in self._unsubmitted_store_jobs}
+                self._unsubmitted_store_jobs = [
+                    x for x in self._unsubmitted_store_jobs if x[0] not in flush
+                ]
+                for job_id in flush:
+                    if (
+                        kv_connector_metadata.store_jobs.pop(job_id, None) is not None
+                        or job_id in pending
+                    ):
+                        self._connector_worker_meta.mark_completed(job_id)
+                        self._connector_worker_meta.cancelled_stores.add(job_id)
+                assert isinstance(self.worker, CPUOffloadingWorker)
+                self.worker.cancel_stores(flush)
+                self.worker.wait(flush)
+            return
+
         # Pop jobs_to_flush from store_jobs into _unsubmitted_store_jobs
         # so the existing submission loop below submits them before wait().
         if kv_connector_metadata.jobs_to_flush:
@@ -243,13 +274,27 @@ class OffloadingConnectorWorker:
         if kv_connector_metadata.jobs_to_flush:
             self.worker.wait(kv_connector_metadata.jobs_to_flush)
 
-    def start_kv_transfers(self, metadata: OffloadingConnectorMetadata):
+    def _submit_stores(self) -> None:
         assert self.worker is not None
         for job_id, src_spec, dst_spec in self._unsubmitted_store_jobs:
             success = self.worker.submit_store(job_id, src_spec, dst_spec)
             assert success
         self._unsubmitted_store_jobs.clear()
 
+    def start_kv_transfers(self, metadata: OffloadingConnectorMetadata):
+        gate = self.store_gate
+        if gate is None:
+            self._submit_stores()
+        urgent = gate is not None and any(
+            job.sync for job in metadata.load_jobs.values()
+        )
+        with gate.priority() if gate is not None and urgent else nullcontext():
+            self._submit_loads(metadata)
+        if gate is not None:
+            self._submit_stores()
+
+    def _submit_loads(self, metadata: OffloadingConnectorMetadata) -> None:
+        assert self.worker is not None
         sync_job_ids: set[int] = set()
         for job_id, entry in metadata.load_jobs.items():
             assert isinstance(entry.dst_spec, GPULoadStoreSpec)
@@ -298,7 +343,13 @@ class OffloadingConnectorWorker:
         for transfer_result in self.worker.get_finished():
             # we currently do not support job failures
             job_id = transfer_result.job_id
-            assert transfer_result.success
+            if self.store_gate is not None and transfer_result.cancelled:
+                assert job_id not in self._load_jobs
+                self._connector_worker_meta.cancelled_stores.add(job_id)
+                self._connector_worker_meta.mark_completed(job_id)
+                continue
+            if not transfer_result.success:
+                raise RuntimeError(f"KV transfer job {job_id} failed on this worker")
             is_load = job_id in self._load_jobs
             if (
                 transfer_result.transfer_time is not None

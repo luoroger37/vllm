@@ -46,6 +46,7 @@ from vllm.v1.kv_offload.base import (
     get_offload_block_hash,
     get_offload_group_idx,
 )
+from vllm.v1.kv_offload.tiering.l3 import L3ReadPolicy
 from vllm.v1.request import Request
 
 if TYPE_CHECKING:
@@ -467,3 +468,46 @@ class OffloadingEventsTracker:
                 locality=locality,
                 ownership=event.ownership,
             )
+
+
+_DEFAULT_L3_POLICY = L3ReadPolicy()
+
+
+def l3_prefill_request(
+    req: Request,
+    block_size: int,
+    *,
+    policy: L3ReadPolicy = _DEFAULT_L3_POLICY,
+):
+    """Snapshot sequence identity while the scheduler owns the prompt."""
+    from vllm.v1.kv_offload.tiering.l3 import SAMPLE, L3Request, sequence_samples
+
+    params = req.kv_transfer_params or {}
+    hint = params.get("l3_hit_hint", 0)
+    if (
+        type(hint) is not int
+        or hint < 0
+        or hint > req.num_prompt_tokens
+        or hint % SAMPLE
+    ):
+        raise ValueError("l3_hit_hint must be an aligned prefix length in tokens")
+    by_block: dict[int, list[int]] = {}
+    for feature in req.mm_features or ():
+        identifier = feature.identifier
+        if (
+            not identifier
+            or len(identifier) != 64
+            or not all(c in "0123456789abcdefABCDEF" for c in identifier)
+        ):
+            continue
+        pos = feature.mm_position
+        end = (pos.offset + pos.length + block_size - 1) // block_size
+        for index in range(pos.offset // block_size, end):
+            by_block.setdefault(index, []).append(int(identifier[:16], 16))
+    samples = sequence_samples(
+        req.prompt_token_ids or (),
+        block_size,
+        req.lora_request.name if req.lora_request else None,
+        by_block,
+    )
+    return L3Request(samples, hint, policy=policy)

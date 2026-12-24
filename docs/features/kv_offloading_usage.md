@@ -232,7 +232,26 @@ Setting `tier_poll_interval_s` to `0` disables the thread; opted-in tiers then g
 
 The optional `eic` tier requires the native EIC SDK 1.7.3 and identical direct packed layouts on all participating pools. Supply `endpoint`, `instance`, `namespace`, a task-owned `domain`, the model and layout digests, `flags_file`, and `log_dir`.
 
-`ttl_seconds` accepts 1–259200 seconds, subject to storage policy. `read_lanes=0` (default) shares a serial client. `read_lanes=1` or `2` uses independently registered staging for each read lane, one asynchronous writer, and a separate existence client. The pool falls back on saturated read lanes; `max_queued_jobs` bounds pending writes in lane mode. `max_lookup_keys` (default 32768) bounds distinct pending and in-flight existence probes. A nonzero `read_timeout_ms` budgets all EIC reads for a request from its first lookup, including promotion queue residence. A nonzero `write_timeout_ms` budgets a write job from submission. A native call still has to return before registered buffers or primary slots can be released.
+Set `ttl_seconds` between 1 and 259200, subject to storage policy.
+With `read_lanes=0` (default), reads and writes share a serial client.
+The v5 protocol allows up to eight dedicated read lanes. The legacy
+protocol allows two. Each lane registers its own staging buffer with the
+shared SDK client. Writes use a separate executor.
+
+By default a saturated read pool rejects new reads. To allow bounded
+waiting on v5, configure at least one lane and set both
+`max_pending_read_jobs` and `read_queue_wait_ms` to positive integers.
+For example, with four lanes, eight pending slots and a 100 ms queue
+budget, up to eight jobs can wait for a lane. The queue deadline cannot
+exceed the request's read deadline. The maximum queue wait is 60000 ms.
+Set both options to zero (default) to disable waiting.
+
+In lane mode, `max_queued_jobs` bounds pending writes. `max_lookup_keys`
+(default 32768) bounds distinct pending and in-flight existence probes.
+A nonzero `read_timeout_ms` budgets reads from the first lookup, including
+promotion queue time. A nonzero `write_timeout_ms` budgets a write job
+from submission. Registered buffers and primary slots stay reserved until
+the native operation returns.
 
 For the certified DeepSeek-V4.1 Full-Prefill PCP8 packed layout,
 `canonical_replicated_pages: true` with `atomic_page_publish: true` stores one
@@ -259,6 +278,40 @@ tier stores a content-addressed object, then writes a checksummed per-prefix
 commit record after the data is acknowledged. It treats missing records,
 invalid records, and payload digest failures as misses. The v2 single-group
 format remains the default. Storage identities isolate all three formats.
+
+### Indexed L3 reads
+
+Set these optional fields inside `l3_events` for the EIC tier.
+They apply to prefill requests that use the L3 index.
+
+| `read_mode` | With a positive `l3_hit_hint` |
+| --- | --- |
+| `optimistic` (default) | Read the hinted prefix directly. |
+| `pessimistic` | Check existence before reading, regardless of the hint. |
+| `tail_probe` | For hints at or above `tail_probe_min_tokens`, probe the configured checkpoints in each full-attention group. Shorter hints use the optimistic path. |
+
+`tail_probe_min_tokens` defaults to 16384 and must be a positive multiple
+of 1024. Set `tail_probe_points` to 1 (default), 2, or 3 to probe checkpoints
+in a single existence call. Every probe includes the tail. For hints
+of at least 16384 tokens, a second point covers 8192 tokens. A third
+covers the two-thirds mark rounded down to a 1024-token boundary.
+A zero hint uses the ordinary existence check.
+
+If every sampled block exists, the tier reads the hinted prefix directly.
+A confirmed miss invalidates the earliest missing sampled checkpoint and
+falls back to ordinary checks. A probe error also falls back, without
+invalidation. The existing request deadline still bounds the read.
+
+Set `adaptive` to `true` to let the worker select the read mode.
+It starts with optimistic reads, switches to probes when the short-read
+rate rises, and bypasses reads on repeated errors. After the cooldown
+it admits a single pessimistic trial. Leave `adaptive` unset to keep
+the configured mode.
+
+An interior gap can survive the tail check. The load result determines
+the usable prefix. Only a zero-hint prefill with a positive existence
+check and a completed read can repair contiguous checkpoints. Once
+writing starts, only successful store acknowledgements advance publication.
 
 ### Filesystem (FS)
 
@@ -525,6 +578,76 @@ For chunked-local attention, CPU cache reuse requires the GPU-local prefix to
 end at an attention-chunk boundary for every chunked-local cache group. Otherwise,
 the connector keeps the GPU prefix and recomputes the remaining tokens. Requests
 with no GPU-local prefix, or with a chunk-aligned prefix, can still reuse CPU KV.
+
+## Experimental joint eviction and store scheduling
+
+Both options are independent and off by default. Enable them on the prefill
+workers only. They do not change the router protocol.
+
+* Set `VLLM_PREMIX_L1=1` for a shared prefix cache with a 32-token hash
+  granularity, eight SWA groups (32-token pages, 128-token windows), and a
+  64-token full-attention group at index 8. Each cached endpoint links the
+  full-attention page to its retained SWA window. Losing the last copy of a
+  dependency invalidates idle, unshared pages through the normal removal
+  event path. Referenced and reuse-watched pages keep their lifetime.
+  Leaf and lower-reuse endpoints are released first within a release batch.
+  An interior full-attention page can also be needed by a longer prefix.
+  Compare actual cache hits and first-token latency before enabling this.
+* To prioritize expedited H2D restores and Mooncake sends over speculative
+  D2H stores, merge the following fields into the outer `MultiConnector`
+  `kv_connector_extra_config` alongside `connectors`. The offloading
+  connector must use the CPU transfer worker.
+
+    ```json
+    {"pause_gated_stores": true, "chunk_blocks": 16, "store_max_defer_ms": 200}
+    ```
+
+  Each slice contains up to `chunk_blocks` GPU pages from one cache group.
+  The default is 16. The cumulative pause limit per write defaults to 200 ms.
+  A flush or an expired wait cancels unfinished writes after the current DMA
+  is fenced. Cancelled writes cannot publish new secondary-tier checkpoints.
+  Extra launches and fences may cost more than the contention saved.
+
+## Per-rank EIC read limit
+
+With a single EIC secondary tier, set `max_inflight_l3_read_bytes`
+in the OffloadingConnector's `kv_connector_extra_config` to cap outstanding
+promotion bytes per DP rank. Zero (the default) disables the cap. A positive
+limit must fit at least one physical chunk. Each allocated chunk is charged
+at the primary row stride until worker completion, even for asynchronous
+loads. A failed read returns the failed portion. Cancellation waits for
+outstanding I/O. CPU-only hits and local prefix hits cost no L3 bytes.
+
+The scheduler retries without blocking other requests for up to
+`l3_read_wait_ms` (default 200 ms). On expiry or a prefix larger than
+the limit, it uses the available prefix and computes the rest.
+`sync_load_budget_bytes` independently selects synchronous versus
+asynchronous H2D within a step. Router hints do not bypass the limit.
+
+## Optional DSv4.1 host windows
+
+On a DSv4.1 prefill worker with prefix caching, the V2 model runner and
+`--swa-bounded-replay`, set `VLLM_SWA_HOST_SLOTS=32` to keep up to 32 exact
+sliding windows per local data-parallel rank. The default is `0` (disabled).
+Use TP, PP and context parallel sizes of one. Leave it off on Decode.
+The feature requires eight 32-token sliding groups with a 128-token window
+and one cacheable 64-token full-attention group.
+
+At the final prefill step, the snapshot ends at the last complete
+64-token boundary. Each prefill chunk keeps up to 63 extra rows in
+both the decoder and DSpark draft layers. Two additional SWA pages
+per group protect these rows between chunks. A
+matching local window can supply four pages per sliding group before a
+suffix runs. The cache neither changes prefix length nor advertises a hit.
+A missing or evicted window, a full hit that still needs logits, or a
+nonlocal asynchronous read retains native replay semantics. A P/D load
+that already restores the window needs no host copy.
+
+Each rank reserves pinned memory equal to the slot count times four times
+the sum of the layer page sizes across the sliding groups. Eviction only
+reuses a slot. The host windows are never sent to the offloading tiers.
+Measure local reuse, copy time and end-to-end latency for your prompts
+before enabling the option.
 
 ## Further Reading
 

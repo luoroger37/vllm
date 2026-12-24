@@ -710,3 +710,66 @@ def test_load_waits_for_pending_compute_stream_writes(default_vllm_config) -> No
                 torch.testing.assert_close(gpu_tensor[block_id].cpu(), expected)
     finally:
         worker.shutdown()
+
+
+@pytest.mark.parametrize("action", ["resume", "timeout", "flush"])
+def test_gated_hma_round_trip(default_vllm_config, action):
+    """Copy sparse groups through offset CPU chunks, then expedite the restore."""
+    from vllm.v1.kv_offload.cpu.store_gate import StoreGate
+
+    page_size = 512
+    tensors = [
+        torch.randint(0, 127, (32, page_size), dtype=torch.int8, device=DEVICES[0])
+        for _ in range(3)
+    ]
+    caches = CanonicalKVCaches(
+        tensors=[
+            CanonicalKVCacheTensor(tensor=t, page_size_bytes=page_size) for t in tensors
+        ],
+        group_data_refs=[
+            [CanonicalKVCacheRef(tensor_idx=g, page_size_bytes=page_size)]
+            for g in range(3)
+        ],
+    )
+    worker = CPUOffloadingWorker(
+        kv_caches=caches, blocks_per_chunk=3, num_cpu_chunks=16
+    )
+    host = worker._store_handler.dst_tensors
+    for t in host:
+        t.fill_(0)
+    gate = StoreGate(
+        chunk_blocks=2, store_max_defer_ms=0 if action == "timeout" else 2000
+    )
+    worker.enable_store_gate(gate)
+    src = GPULoadStoreSpec([2, 5, 7, 8, 10, 11, 12, 16, 20], [5, 0, 4], [0, 0, 2])
+    dst = CPULoadStoreSpec([5, 1, 4, 7])
+    try:
+        with gate.priority():
+            assert worker.submit_store(10, src, dst)
+            if action == "flush":
+                worker.cancel_stores({10})
+            if action != "resume":
+                worker.wait({10})
+                (result,) = worker.get_finished()
+                assert result.cancelled and not result.success
+                assert all(t.count_nonzero().item() == 0 for t in host)
+                return
+        worker.wait({10})
+        (result,) = worker.get_finished()
+        assert result.success and result.transfer_size == 9 * page_size
+        originals = [t.clone() for t in tensors]
+        for t in tensors:
+            t.zero_()
+        assert worker.submit_load(11, dst, src, expedited=True)
+        worker.wait({11})
+        (result,) = worker.get_finished()
+        assert result.success
+        for t, old, indices in zip(
+            tensors, originals, ([2, 5, 7, 8, 10], [], [11, 12, 16, 20])
+        ):
+            expected = torch.zeros_like(old)
+            if indices:
+                expected[indices] = old[indices]
+            assert torch.equal(t, expected)
+    finally:
+        worker.shutdown()

@@ -1599,6 +1599,46 @@ def test_abort_queued_request_does_not_build_store_job(
     assert queued_req_id not in runner.connector_scheduler._req_status
 
 
+@pytest.mark.parametrize("confirmed_prompt", [8192, 8704])
+def test_decode_checkpoint_requires_durable_prompt(request_runner, confirmed_prompt):
+    """The remote prefill transfer does not acknowledge its last 512-token page."""
+    from vllm.v1.kv_offload.tiering.l3 import L3Request, sequence_samples
+
+    runner = request_runner(
+        block_size=128,
+        blocks_per_chunk=4,
+        num_gpu_blocks=96,
+        async_scheduling=False,
+    )
+    runner.new_request(
+        token_ids=list(range(8704)),
+        kv_transfer_params={"do_remote_prefill": True, "l3_hit_hint": 8192},
+    )
+    scheduler = runner.connector_scheduler
+    state = scheduler._req_status[str(runner.req_id)]
+    state.req.append_output_token_ids(list(range(8704, 9728)))
+    state.update_offload_keys()
+    output = SchedulerOutput.make_empty()
+    output.num_scheduled_tokens[state.req.request_id] = 0
+    scheduler._build_store_jobs(output)
+
+    ctx = state.req_context
+    assert ctx.get_state(L3Request) is None
+    # A remote prompt is not a storage ACK. Replay the actual page receipts.
+    l3 = L3Request(sequence_samples(state.req.all_token_ids, 128), 0, decode=True)
+    keys = state.group_states[0].offload_keys
+    assert ctx.get_offload_key_position(keys[17]) == 9216
+    assert not l3.confirmed
+    strides = {0: 512}
+    assert not l3.stored(ctx, keys[: confirmed_prompt // 512], strides)
+    delta = l3.stored(ctx, [keys[17]], strides)
+    assert delta == (l3.samples[8:9] if confirmed_prompt == 8704 else [])
+    if confirmed_prompt == 8192:
+        assert l3.confirmed == {0: 8192}
+        assert l3.stored(ctx, [keys[16]], strides) == l3.samples[8:9]
+    assert not l3.stored(ctx, keys[:18], strides)
+
+
 def test_store_jobs_wait_for_missing_offload_key(request_runner):
     """Allocated chunks must wait until their block hash becomes available."""
     block_size = 4
@@ -2797,6 +2837,7 @@ _SCAN_BEHAVIOR = {
     LookupResult.HIT: (1, 3),
     LookupResult.HIT_PENDING: (1, None),
     LookupResult.RETRY: (3, None),
+    LookupResult.WAIT_BUDGET: (1, None),
     LookupResult.MISS: (3, 0),
 }
 
@@ -5957,3 +5998,95 @@ class TestMambaHybridOffloadServing:
             False,
         ]
         assert self._roundtrip_served_tokens(scheduler) == 16
+
+
+def test_cancelled_store_releases_tier_buffers_without_cascade(monkeypatch):
+    """A cancelled writer vetoes publication even when its peer succeeded."""
+    scheduler, manager = _make_tiering_engine_scheduler([{"type": "example"}])
+    try:
+        submitted = []
+        monkeypatch.setattr(
+            manager.secondary_tiers[0], "submit_store", submitted.append
+        )
+        ids = _store_in_flight(scheduler)
+        connector = scheduler.connector.connector_scheduler
+        for i in ids:
+            connector._jobs[i].pending_count = 2
+        primary = manager.primary_tier
+        assert primary._num_write_pending_chunks > 0
+        for cancelled in (ids, set()):
+            scheduler.update_from_output(
+                scheduler.schedule(),
+                create_model_runner_output(
+                    [],
+                    kv_connector_worker_meta=OffloadingWorkerMetadata(
+                        completed_jobs=dict.fromkeys(ids, 1), cancelled_stores=cancelled
+                    ),
+                ),
+            )
+            if cancelled:
+                assert primary._num_write_pending_chunks > 0
+        assert not submitted
+        assert primary._num_write_pending_chunks == 0
+        assert not connector._jobs
+        assert not connector._block_id_to_pending_jobs
+    finally:
+        scheduler.shutdown()
+
+
+@pytest.mark.parametrize("decode", [False, True])
+def test_indexed_eic_attaches_read_repair_only_on_prefill(decode):
+    from vllm.v1.kv_offload.tiering.l3 import L3Request
+
+    scheduler = _make_partial_tail_scheduler()
+    scheduler._eic_l3_page = 64
+    _make_partial_tail_request(
+        scheduler, {"do_remote_prefill": decode, "l3_hit_hint": 0}
+    )
+    state = scheduler._req_status["req"].req_context.get_state(L3Request)
+    assert (state is None) == decode
+    if not decode:
+        assert state.repair_eligible and not state.probe_hit
+
+
+@pytest.mark.parametrize("mode", ["optimistic", "pessimistic", "tail_probe"])
+def test_scheduler_snapshots_l3_policy(mode):
+    from dataclasses import replace
+
+    from vllm.v1.kv_offload.tiering.l3 import L3Request, L3State
+
+    options = dict(index_block_size=128, read_mode=mode, tail_probe_min_tokens=2048)
+    tier = dict(type="eic", l3_events=options)
+    # Test policy binding independently of the worker's packed page layout.
+    model = _make_vllm_config(extra_config={"self_describing_kv_events": True})
+    model.speculative_config = None
+    cache = _make_mamba_hybrid_kv_cache_config()
+    config = build_offloading_config(model, cache)
+    spec = MockOffloadingSpec(
+        replace(config, extra_config={**config.extra_config, "secondary_tiers": [tier]})
+    )
+    scheduler = OffloadingConnectorScheduler(spec, model, cache)
+    _make_partial_tail_request(scheduler, {"l3_hit_hint": 0})
+    ctx = scheduler._req_status["req"].req_context
+    state = ctx.get_state(L3Request)
+    assert state.state is L3State.INIT and state.mode.value == mode
+    assert state.policy.tail_probe_min_tokens == 2048
+    assert state.initial_hint == 0 and state.repair_eligible
+
+
+def test_scheduler_rejects_multiple_indexed_tiers():
+    from dataclasses import replace
+
+    model = _make_vllm_config(extra_config={"self_describing_kv_events": True})
+    model.speculative_config = None
+    cache = _make_mamba_hybrid_kv_cache_config()
+    config = build_offloading_config(model, cache)
+    tier = dict(type="eic", l3_events=dict(index_block_size=128))
+    spec = MockOffloadingSpec(
+        replace(
+            config,
+            extra_config={**config.extra_config, "secondary_tiers": [tier, tier]},
+        )
+    )
+    with pytest.raises(ValueError, match="Only one L3 event domain"):
+        OffloadingConnectorScheduler(spec, model, cache)
