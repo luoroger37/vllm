@@ -4,12 +4,18 @@
 
 import queue
 import threading
+import weakref
 from collections.abc import Iterable
 
 import pytest
 
 from vllm.v1.kv_offload.base import OffloadKey, ReqContext, make_offload_key
-from vllm.v1.kv_offload.tiering.async_lookup import AsyncLookupManager, LookupPhase
+from vllm.v1.kv_offload.tiering.async_lookup import (
+    AsyncLookupManager,
+    LookupBatch,
+    LookupStage,
+    LookupVerdict,
+)
 
 
 def _key(i: int) -> OffloadKey:
@@ -49,6 +55,28 @@ class InMemoryLookupManager(AsyncLookupManager):
 
 
 class TestAsyncLookupManager:
+    @pytest.mark.parametrize("probe", [False, True])
+    def test_worker_releases_idle_request(self, probe: bool):
+        """A drained worker must release the last request without another lookup."""
+        mgr = InMemoryLookupManager()
+        released = threading.Event()
+        ctx = _ctx()
+        weakref.finalize(ctx, released.set)
+        try:
+            if probe:
+                future = mgr.submit_probe(lambda request=ctx: request.req_id)
+                assert future.result(timeout=5) == ctx.req_id
+            else:
+                assert mgr.lookup(_key(1), ctx) is None
+                mgr.flush()
+                assert mgr._results_ready.wait(timeout=5)
+                mgr.drain_results()
+                mgr.cleanup(ctx.req_id)
+            del ctx
+            assert released.wait(timeout=3)
+        finally:
+            mgr.shutdown()
+
     @pytest.mark.parametrize("fail_after", [0, 1])
     def test_iterator_failure_returns_misses_and_preserves_progress(self, fail_after):
         class FailingIteratorLookupManager(AsyncLookupManager):
@@ -89,13 +117,13 @@ class TestAsyncLookupManager:
     def test_found_key_returns_true(self):
         mgr = InMemoryLookupManager(existing_keys={_key(1)})
         assert mgr.lookup(_key(1), _ctx()) is None
-        assert mgr._lookup_state[_key(1)].phase is LookupPhase.PENDING
+        assert mgr._lookup_state[_key(1)].stage is LookupStage.PENDING
         mgr.flush()
-        assert mgr._lookup_state[_key(1)].phase is LookupPhase.IN_FLIGHT
+        assert mgr._lookup_state[_key(1)].stage is LookupStage.IN_FLIGHT
         mgr._results_ready.wait()
         mgr._results_ready.clear()
         assert mgr.lookup(_key(1), _ctx()) is True
-        assert mgr._lookup_state[_key(1)].phase is LookupPhase.RESOLVED
+        assert mgr._lookup_state[_key(1)].stage is LookupStage.RESOLVED
         mgr.shutdown()
 
     def test_not_found_key_returns_false(self):
@@ -214,10 +242,10 @@ class TestAsyncLookupManager:
             assert mgr.lookup(key, _ctx("req_a")) is None
             mgr.flush()
             assert probe_started.wait(timeout=5)
-            assert mgr._lookup_state[key].phase is LookupPhase.IN_FLIGHT
+            assert mgr._lookup_state[key].stage is LookupStage.IN_FLIGHT
             mgr.cleanup("req_a")
             assert mgr.lookup(key, ctx_b) is None
-            assert mgr._lookup_state[key].phase is LookupPhase.IN_FLIGHT
+            assert mgr._lookup_state[key].stage is LookupStage.IN_FLIGHT
             mgr.flush()
 
             release_probe.set()
@@ -273,7 +301,9 @@ class TestAsyncLookupManager:
         mgr._results_ready.wait()
         mgr._results_ready.clear()
         current_result = mgr._pending_results.get(timeout=5)
-        mgr._pending_results.put([(key, stale_generation, True)])
+        mgr._pending_results.put(
+            (LookupBatch(ctx_a, ((key, stale_generation, LookupVerdict.HIT),)),)
+        )
         mgr._pending_results.put(current_result)
         mgr.drain_results()
         assert mgr.lookup(key, ctx_b) is False
@@ -376,7 +406,7 @@ class TestAsyncLookupManager:
         # Entry retained (now False) with reverse index intact, so cleanup()
         # (which direct-indexes _lookup_state per reverse-index key) tears down
         # both structures without raising.
-        assert mgr._lookup_state[_key(1)].result is False
+        assert mgr._lookup_state[_key(1)].result is LookupVerdict.ERROR
         assert _key(1) in mgr._req_keys["reqA"]
         mgr.cleanup("reqA")
         assert _key(1) not in mgr._lookup_state
@@ -407,8 +437,8 @@ class TestAsyncLookupManager:
                 mgr.flush()
                 mgr._results_ready.wait()
                 mgr._results_ready.clear()
-            expected = LookupPhase.IN_FLIGHT if flushed else LookupPhase.PENDING
-            assert mgr._lookup_state[_key(1)].phase is expected
+            expected = LookupStage.IN_FLIGHT if flushed else LookupStage.PENDING
+            assert mgr._lookup_state[_key(1)].stage is expected
 
             mgr.mark_miss([_key(1)])
             if not flushed:
@@ -423,7 +453,7 @@ class TestAsyncLookupManager:
     def test_enqueue_once_invariant_enforced(self):
         """A key is enqueued for probing exactly once, so drain_results() may
         receive at most one result per key. Normal operation resolves a key a
-        single time; a second result for an already-decided key trips the assert
+        single time; a second result for an already-decided key trips the guard
         that guards the invariant (a silent overwrite could flip a corrected
         miss back to True and reopen the failed-load livelock)."""
         mgr = InMemoryLookupManager(existing_keys={_key(1)})
@@ -439,9 +469,13 @@ class TestAsyncLookupManager:
         assert mgr._pending_results.empty()
 
         # (b) A stray/duplicate result for the now-decided key violates the
-        # enqueue-once invariant and must trip the assert.
+        # enqueue-once invariant and must be rejected.
         generation = mgr._lookup_state[_key(1)].generation
-        mgr._pending_results.put([(_key(1), generation, True)])
-        with pytest.raises(AssertionError):
-            mgr.drain_results()
+        mgr._pending_results.put(
+            (LookupBatch(ctx, ((_key(1), generation, LookupVerdict.CONFIRMED_MISS),)),)
+        )
+        mgr.drain_results()
+        assert mgr.invalid_transitions == 1
+        assert mgr.lookup(_key(1), ctx) is True
+        assert mgr._outstanding_keys == 0
         mgr.shutdown()

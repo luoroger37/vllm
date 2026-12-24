@@ -38,7 +38,7 @@ from vllm.v1.kv_offload.base import (
     get_offload_group_idx,
 )
 from vllm.v1.kv_offload.file_mapper import FileMapper
-from vllm.v1.kv_offload.tiering.async_lookup import AsyncLookupManager
+from vllm.v1.kv_offload.tiering.async_lookup import AsyncLookupManager, LookupVerdict
 from vllm.v1.kv_offload.tiering.backpressure import BackpressureDetector
 from vllm.v1.kv_offload.tiering.base import (
     JobResult,
@@ -49,6 +49,12 @@ from vllm.v1.kv_offload.tiering.base import (
 )
 from vllm.v1.kv_offload.tiering.eic_page import EicPageChunks, EicPageLayout
 from vllm.v1.kv_offload.tiering.host_budget import HostByteBudget, HostByteLease
+from vllm.v1.kv_offload.tiering.l3 import (
+    L3EventClient,
+    L3EventsConfig,
+    L3Request,
+    record_l3_probe,
+)
 
 logger = init_logger(__name__)
 
@@ -108,6 +114,7 @@ class _EicReadWindow:
 
 @dataclass
 class _EicReadProgress:
+    acquire_by: float | None = None
     keys: list[OffloadKey] = field(default_factory=list)
     lock: LockType = field(default_factory=threading.Lock)
 
@@ -119,20 +126,50 @@ class _EicReadState:
     first_gap: int | None = None
 
 
+@dataclass
+class _EicResult(JobResult):
+    # A verified storage gap, unlike timeouts, cancellations or admission errors.
+    missing: bool = False
+
+
 class _EicLookup(AsyncLookupManager):
     def __init__(self, tier: EicTierManager, max_outstanding_keys: int):
         self._tier = tier
         super().__init__(
             tier_type=tier.tier_type,
             max_outstanding_keys=max_outstanding_keys,
-            context_independent=not tier._read_recompute_tokens_per_second,
+            context_independent=not tier._read_recompute_tokens_per_second
+            and tier._l3_pub is None,
         )
+
+    on_batch_result = staticmethod(record_l3_probe)
+
+    def check_tail(self, keys: list[OffloadKey], ctx: ReqContext) -> list[bool]:
+        # One request-local RPC even for replicated objects and a small
+        # ordinary lookup batch limit. Coalesce groups sharing one page.
+        tier = self._tier
+        window = ctx.get_state(_EicReadWindow)
+        deadline = window.deadline if window else tier._deadline(tier._read_timeout_ms)
+        if tier._page_layout is not None:
+            choices = [(tier._page_key(get_offload_block_hash(k)),) for k in keys]
+        else:
+            replicas = (False, True) if tier._deduplicate else (False,)
+            choices = [tuple(tier._storage_key(k, r) for r in replicas) for k in keys]
+        names = list(dict.fromkeys(n for row in choices for n in row))
+        hits = tier._exist_names(names, tier._lookup_client, deadline)
+        by_name = dict(zip(names, hits, strict=True))
+        return [any(by_name[n] for n in row) for row in choices]
 
     def batch_lookup(
         self, keys: list[OffloadKey], req_context: ReqContext
-    ) -> Iterable[bool]:
+    ) -> tuple[LookupVerdict, ...]:
         window = req_context.get_state(_EicReadWindow)
-        return self._tier.exists(keys, window.deadline if window is not None else None)
+        deadline = window.deadline if window else None
+        if self._tier._l3_pub is not None:
+            hits = self._tier.exists(keys, deadline, strict=True)
+        else:
+            hits = self._tier.exists(keys, deadline)
+        return tuple(LookupVerdict.parse(hit) for hit in hits)
 
 
 class EicAdminOperations:
@@ -249,6 +286,9 @@ class EicTierManager(SecondaryTierManager):
         lookup_batch_keys: int = 1024,
         endpoint_type: str = "fixed_list",
         zero_copy_pages: bool = False,
+        l3_events: dict[str, Any] | None = None,
+        max_pending_read_jobs: int = 0,
+        read_queue_wait_ms: int = 0,
     ) -> None:
         super().__init__(
             offloading_spec, primary_kv_view, tier_type, backpressure_detector
@@ -261,7 +301,7 @@ class EicTierManager(SecondaryTierManager):
             raise ValueError("EIC requires a bounded domain and model/layout digests")
         direct_pages = protocol_version == "v5"
         max_batch = 256 if direct_pages else 64
-        max_lanes = 4 if direct_pages else 2
+        max_lanes = 8 if direct_pages else 2
         if not 0 < ttl_seconds <= 259200 or not 0 < batch_chunks <= max_batch:
             raise ValueError("Invalid EIC TTL or batch size")
         if max_queued_jobs <= 0 or max_lookup_keys <= 0:
@@ -276,8 +316,20 @@ class EicTierManager(SecondaryTierManager):
             raise ValueError("EIC minimum prompt lengths must be non-negative")
         if host_byte_budget_bytes < 0:
             raise ValueError("EIC host byte budget must be non-negative")
-        if not 0 <= read_lanes <= max_lanes:
+        if type(read_lanes) is not int or not 0 <= read_lanes <= max_lanes:
             raise ValueError(f"EIC read_lanes must be between 0 and {max_lanes}")
+        if (
+            type(max_pending_read_jobs) is not int
+            or type(read_queue_wait_ms) is not int
+            or max_pending_read_jobs < 0
+            or not 0 <= read_queue_wait_ms <= 60_000
+            or bool(max_pending_read_jobs) != bool(read_queue_wait_ms)
+            or (max_pending_read_jobs and not (direct_pages and read_lanes))
+        ):
+            raise ValueError(
+                "EIC read queue requires v5 read lanes, positive max_pending_read_jobs "
+                "and read_queue_wait_ms (1..60000), or both set to zero"
+            )
         if not 1 <= lookup_batch_keys <= 4096:
             raise ValueError("EIC lookup_batch_keys must be between 1 and 4096")
         if not all(0 <= ms <= 60_000 for ms in (read_timeout_ms, write_timeout_ms)):
@@ -315,6 +367,12 @@ class EicTierManager(SecondaryTierManager):
         if offloading_spec.blocks_per_chunk != 1:
             raise ValueError("EIC direct layout requires one GPU block per chunk")
         config = offloading_spec.config
+        self._l3_pub: L3EventClient | None = None
+        events = (
+            L3EventsConfig.parse(l3_events, offloading_spec)
+            if l3_events is not None
+            else None
+        )
         self._engine_id = config.engine_id
         self._write_receipts = os.getenv("EIC_WRITE_RECEIPTS") == "1"
         self._read_receipts = os.getenv("EIC_READ_RECEIPTS") == "1"
@@ -487,6 +545,11 @@ class EicTierManager(SecondaryTierManager):
         self._read_min_prompt_tokens = read_min_prompt_tokens
         self._write_timeout_ms = write_timeout_ms
         self._read_lane_count = read_lanes
+        self._max_pending_read_jobs = max_pending_read_jobs
+        self._read_queue_wait_s = read_queue_wait_ms / 1000
+        # Manager-owned FIFO. Waiting jobs hold their Host lease, but no
+        # staging lane, executor work item or RDMA operation.
+        self._waiting_reads: dict[int, tuple[TransferJob, float | None, float]] = {}
         self._observed_read_rate = float(_READ_BYTES_PER_SECOND)
         self._read_ema_initialized = False
         self._resources = ExitStack()
@@ -586,6 +649,11 @@ class EicTierManager(SecondaryTierManager):
             return _EicLane(client, staging, view)
 
         try:
+            if events is not None and config.parallel.rank == 0:
+                self._l3_pub = L3EventClient(
+                    events, config.parallel.data_parallel_index
+                )
+                self._resources.callback(self._l3_pub.close)
             shared_storage = open_storage()
             self._write_lane = open_lane(shared_storage)
             self._read_lanes: SimpleQueue[_EicLane] = SimpleQueue()
@@ -693,12 +761,23 @@ class EicTierManager(SecondaryTierManager):
     def _page_data_key(self, digest: bytes) -> str:
         return f"{self._prefix}page:{digest.hex()}"
 
+    def _integrity_failure(self, message: str) -> None:
+        # A corrupt page cannot be promoted but is not KEY_NOT_EXIST.
+        if self._l3_pub is not None:
+            raise OSError(message)
+        logger.warning(message)
+
     def _outcomes(self, status, outcome, count: int, *, missing_ok: bool) -> list[bool]:
         code = self._sdk.StatusCode
         entries = list(outcome.status_codes)
+        if isinstance(status, (bool, float)) or any(
+            isinstance(v, (bool, float)) for v in entries
+        ):
+            raise RuntimeError("invalid EIC status type")
         allowed = (code.SUCCESS, code.PARTIAL_FAILED, code.KEY_NOT_EXIST)
         missing_batch = (
             missing_ok
+            and self._l3_pub is None
             and status == code.FAILED
             and code.KEY_NOT_EXIST in entries
             and all(item in (code.SUCCESS, code.KEY_NOT_EXIST) for item in entries)
@@ -707,6 +786,12 @@ class EicTierManager(SecondaryTierManager):
             raise RuntimeError(
                 f"EIC batch error {status}, outcomes={len(entries)}/{count}"
             )
+        if (
+            self._l3_pub is not None
+            and missing_ok
+            and any(item not in (code.SUCCESS, code.KEY_NOT_EXIST) for item in entries)
+        ):
+            raise RuntimeError("EIC read returned an error other than a missing key")
         return [item == code.SUCCESS for item in entries]
 
     @staticmethod
@@ -763,12 +848,16 @@ class EicTierManager(SecondaryTierManager):
         return [True if found else False if next(full) else None for found in replica]
 
     def exists(
-        self, keys: list[OffloadKey], deadline: float | None = None
+        self,
+        keys: list[OffloadKey],
+        deadline: float | None = None,
+        *,
+        strict: bool = False,
     ) -> list[bool]:
         if deadline is None:
             deadline = self._deadline(self._read_timeout_ms)
         if self._page_layout is not None:
-            return self._pages_exist(keys, deadline)
+            return self._pages_exist(keys, deadline, strict=strict)
         found = []
         try:
             for start in range(0, len(keys), self._batch_chunks):
@@ -779,12 +868,14 @@ class EicTierManager(SecondaryTierManager):
                 )
                 found.extend(mode is not None for mode in modes)
         except Exception as exc:
+            if strict:
+                raise
             logger.warning("EIC probe failed; falling back to recomputation: %s", exc)
             found.extend([False] * (len(keys) - len(found)))
         return found
 
     def _pages_exist(
-        self, keys: list[OffloadKey], deadline: float | None
+        self, keys: list[OffloadKey], deadline: float | None, *, strict: bool
     ) -> list[bool]:
         names = [self._page_key(get_offload_block_hash(key)) for key in keys]
         unique = list(dict.fromkeys(names))
@@ -794,6 +885,8 @@ class EicTierManager(SecondaryTierManager):
                 hits = self._exist_names(batch, self._lookup_client, deadline)
                 results.update(zip(batch, hits, strict=True))
         except Exception as exc:
+            if strict:
+                raise
             logger.warning("EIC page probe failed: %s", exc)
         return [results.get(name, False) for name in names]
 
@@ -892,10 +985,7 @@ class EicTierManager(SecondaryTierManager):
                     view[header_end : start + nbytes],
                 )
                 if view[start:header_end] != expected:
-                    logger.warning(
-                        "EIC payload integrity check failed for group %s",
-                        get_offload_group_idx(key),
-                    )
+                    self._integrity_failure("EIC payload integrity check failed")
                     continue
                 self._copy_spans(
                     view,
@@ -1069,7 +1159,7 @@ class EicTierManager(SecondaryTierManager):
             payload = start + _COMMIT_BYTES
             ref = view[start:digest_end]
             if view[digest_end:payload] != _payload_checksum(name, ref):
-                logger.warning("EIC commit record failed integrity check")
+                self._integrity_failure("EIC commit record failed integrity check")
                 continue
             digest = bytes(ref)
             offsets.setdefault(digest, payload)
@@ -1092,7 +1182,7 @@ class EicTierManager(SecondaryTierManager):
             if actual == digest:
                 valid.add(digest)
             else:
-                logger.warning("EIC complete page failed integrity check")
+                self._integrity_failure("EIC complete page failed integrity check")
         copy_start_ns = time.monotonic_ns() if observe else 0
         successful = []
         for digest, chunks in ready:
@@ -1197,7 +1287,9 @@ class EicTierManager(SecondaryTierManager):
                         self._staging_crc32c(lane, start, end)
                         != _CRC32C.unpack_from(view, end)[0]
                     ):
-                        logger.warning("EIC v5 page failed CRC32C verification")
+                        self._integrity_failure(
+                            "EIC v5 page failed CRC32C verification"
+                        )
                         continue
                 for group, (_, slot) in chunks.items():
                     self._copy_spans(
@@ -1280,7 +1372,7 @@ class EicTierManager(SecondaryTierManager):
                 for begin, end in spans:
                     crc = extend(crc, primary + base + begin, end - begin)
                 if crc != _CRC32C.unpack_from(self._data, base + crc_offset)[0]:
-                    logger.warning("EIC v5 page failed CRC32C verification")
+                    self._integrity_failure("EIC v5 page failed CRC32C verification")
                     continue
             successful.append(key)
         if observed_job is not None:
@@ -1368,10 +1460,13 @@ class EicTierManager(SecondaryTierManager):
         progress: _EicReadProgress | None = None,
     ) -> JobResult:
         pooled = load and self._read_lane_count > 0
+        acquire_by = progress.acquire_by if progress is not None else None
         if pooled and (self._read_borrow_executor or self._read_batch_executor):
             started = time.monotonic_ns()
             try:
-                remaining = self._remaining_ms(deadline)
+                remaining = self._remaining_ms(
+                    acquire_by if acquire_by is not None else deadline
+                )
                 lane = self._read_lanes.get(
                     timeout=None if remaining is None else remaining / 1_000
                 )
@@ -1386,6 +1481,12 @@ class EicTierManager(SecondaryTierManager):
         else:
             lane = self._read_lanes.get_nowait() if pooled else self._write_lane
         try:
+            # A previous job may still be returning a borrowed staging lane.
+            # Even if polling was delayed, do not start a stale queued read.
+            if acquire_by is not None and (
+                job.req_context.request_finished or time.monotonic() >= acquire_by
+            ):
+                return JobResult(job_id=job.job_id, success=False)
             return self._transfer_on_lane(
                 job, lane, deadline, load=load, progress=progress
             )
@@ -1529,6 +1630,7 @@ class EicTierManager(SecondaryTierManager):
         successful = []
         bytes_transferred = 0
         write_ack_unknown = False
+        missing = False
         keys = list(job.keys)
         chunks = [int(chunk) for chunk in job.chunk_ids]
         if len(keys) != len(chunks) or any(
@@ -1586,6 +1688,9 @@ class EicTierManager(SecondaryTierManager):
                         type(exc).__name__,
                         time.monotonic(),
                     )
+        else:
+            # With L3 enabled, transport and integrity errors bypass this branch.
+            missing = load and len(successful) < len(keys)
         if load and pages is not None:
             if (
                 not self._direct_pages
@@ -1595,7 +1700,8 @@ class EicTierManager(SecondaryTierManager):
                 successful = []
             elif len(successful) != len(keys):
                 successful = self._verified_prefix(job.req_context, pages, successful)
-        return JobResult(
+        return _EicResult(
+            missing=missing,
             job_id=job.job_id,
             success=len(successful) == len(keys),
             successful_keys=tuple(successful) if load else None,
@@ -1635,7 +1741,8 @@ class EicTierManager(SecondaryTierManager):
         rate = self._read_recompute_tokens_per_second
         rate_bytes = self._observed_read_rate
         queued = (
-            self._pending_reads / max(self._read_lane_count, 1)
+            (self._pending_reads + len(self._waiting_reads))
+            / max(self._read_lane_count, 1)
             if self._direct_pages
             else 0
         )
@@ -1681,7 +1788,8 @@ class EicTierManager(SecondaryTierManager):
     def lookup(
         self, key: OffloadKey, req_context: ReqContext, *, cached_only: bool = False
     ) -> LookupResult:
-        if req_context.request_finished:
+        l3 = req_context.get_state(L3Request) if self._l3_pub is not None else None
+        if req_context.request_finished or (l3 is not None and l3.read_closed):
             return LookupResult.MISS
         state = req_context.get_state(_EicReadState)
         if state is not None:
@@ -1699,14 +1807,33 @@ class EicTierManager(SecondaryTierManager):
             return LookupResult.MISS
         deadline = self._request_read_deadline(req_context)
         if deadline is not None and time.monotonic() >= deadline:
+            # The request budget takes precedence over a late tail verdict.
+            if l3 is not None:
+                l3.close_reads(error=True)
             return LookupResult.MISS
-        found = (
-            self._lookup.cached_result(key)
+        if l3 is not None:
+            decision = l3.decide_lookup(
+                req_context,
+                key,
+                self._lookup,
+                self._l3_pub,
+                self._lookup.check_tail,
+                cached_only=cached_only,
+            )
+            if decision is not None:
+                return decision
+        verdict = (
+            self._lookup.cached_verdict(key)
             if cached_only
-            else self._lookup.lookup(key, req_context)
+            else self._lookup.lookup_verdict(key, req_context)
         )
-        if found is None:
+        if verdict is None:
             return LookupResult.RETRY
+        found = (
+            l3.on_probe_result(verdict, req_context, key, self._l3_pub)
+            if l3 is not None
+            else verdict is LookupVerdict.HIT
+        )
         return LookupResult.HIT if found else LookupResult.MISS
 
     def should_cascade(self, req_context: ReqContext) -> bool:
@@ -1758,17 +1885,33 @@ class EicTierManager(SecondaryTierManager):
 
     def has_read_capacity(self) -> bool:
         if self._read_lane_count:
-            return self._pending_reads < self._read_lane_count
+            return (
+                self._pending_reads < self._read_lane_count
+                or len(self._waiting_reads) < self._max_pending_read_jobs
+            )
         return len(self._pending) + len(self._retired_reads) < self._max_queued_jobs
 
     def _submit(self, job: TransferJob, *, load: bool) -> None:
         state = None
+        if (
+            load
+            and self._l3_pub is not None
+            and (l3 := job.req_context.get_state(L3Request))
+            and (l3.read_closed or job.req_context.request_finished)
+        ):
+            self._reject_job(job, "read_closed")
+            return
         if load and self._page_layout is not None:
             state = job.req_context.get_state(_EicReadState)
             if state is None:
                 state = _EicReadState()
                 job.req_context.set_state(state)
-            assert state.active_job is None
+            if state.active_job is not None:
+                if l3 := job.req_context.get_state(L3Request):
+                    l3.reject_transition("overlapping load")
+                    l3.close_reads()
+                self._reject_job(job, "overlapping_read")
+                return
         pending_jobs = len(self._pending) + len(self._retired_reads)
         pending_writes = pending_jobs - self._pending_reads
         if not load and self._write_receipts:
@@ -1783,7 +1926,7 @@ class EicTierManager(SecondaryTierManager):
             )
         if self._read_lane_count:
             at_capacity = (
-                self._pending_reads >= self._read_lane_count
+                not self.has_read_capacity()
                 if load
                 else pending_writes >= self._max_queued_jobs
             )
@@ -1803,6 +1946,9 @@ class EicTierManager(SecondaryTierManager):
             if load
             else self._deadline(self._write_timeout_ms)
         )
+        if load and deadline is not None and time.monotonic() >= deadline:
+            self._reject_job(job, "read_deadline")
+            return
         if load and (window := job.req_context.get_state(_EicReadWindow)) is not None:
             pages = transfer_bytes // self._staging_stride
             # Native promotion supplies only the missing contiguous spans.
@@ -1832,8 +1978,44 @@ class EicTierManager(SecondaryTierManager):
                 self._reject_job(job, "host_byte_budget")
                 return
             self._budget_leases[job.job_id] = lease
+        acquire_by = None
+        if load and self._max_pending_read_jobs:
+            acquire_by = time.monotonic() + self._read_queue_wait_s
+            if deadline is not None:
+                acquire_by = min(acquire_by, deadline)
+            if self._pending_reads >= self._read_lane_count:
+                assert state is not None
+                state.active_job = job.job_id
+                self._waiting_reads[job.job_id] = (job, deadline, acquire_by)
+                if self._read_progress_event is not None:
+                    self._read_progress_event.set()
+                return
+        self._start_transfer(job, deadline, load=load, acquire_by=acquire_by)
+        if state is not None:
+            state.active_job = job.job_id
+        if not load and self._write_receipts:
+            logger.info(
+                "EIC write epoch=%s job=%d stage=enqueued chunks=%d bytes=%d "
+                "slots=%s deadline=%s at=%.6f",
+                self._engine_id,
+                job.job_id,
+                len(job.chunk_ids),
+                transfer_bytes,
+                tuple(int(chunk) for chunk in job.chunk_ids),
+                deadline,
+                time.monotonic(),
+            )
+
+    def _start_transfer(
+        self,
+        job: TransferJob,
+        deadline: float | None,
+        *,
+        load: bool,
+        acquire_by: float | None,
+    ) -> None:
         executor = self._read_executor if load else self._write_executor
-        progress = _EicReadProgress() if load and self._direct_pages else None
+        progress = _EicReadProgress(acquire_by) if load and self._direct_pages else None
         with self._read_admission_lock:
             self._pending_reads += int(load)
             try:
@@ -1849,24 +2031,42 @@ class EicTierManager(SecondaryTierManager):
             self._read_progress[job.job_id] = progress
         if not load and self._write_resume_at:
             self._write_probe = job.job_id
-        if state is not None:
-            state.active_job = job.job_id
         if load and (event := self._read_progress_event) is not None:
             future.add_done_callback(lambda _: event.set())
-        if not load and self._write_receipts:
-            logger.info(
-                "EIC write epoch=%s job=%d stage=enqueued chunks=%d bytes=%d "
-                "slots=%s deadline=%s at=%.6f",
-                self._engine_id,
-                job.job_id,
-                len(job.chunk_ids),
-                transfer_bytes,
-                tuple(int(chunk) for chunk in job.chunk_ids),
-                deadline,
-                time.monotonic(),
-            )
+
+    def next_read_queue_delay(self) -> float | None:
+        if not self._waiting_reads:
+            return None
+        return max(
+            0.0, min(t for _, _, t in self._waiting_reads.values()) - time.monotonic()
+        )
+
+    def _advance_read_queue(self) -> None:
+        # A later job may have an earlier request deadline than the head.
+        for jid, (job, deadline, acquire_by) in list(self._waiting_reads.items()):
+            ctx = job.req_context
+            l3 = ctx.get_state(L3Request)
+            now = time.monotonic()
+            if ctx.request_finished or (l3 and l3.read_closed):
+                reason = "read_closed"
+            elif deadline is not None and now >= deadline:
+                reason = "read_deadline"
+            elif now >= acquire_by:
+                reason = "read_queue_deadline"
+                if l3 is not None:
+                    l3.close_reads()
+            elif self._pending_reads < self._read_lane_count:
+                del self._waiting_reads[jid]
+                self._start_transfer(job, deadline, load=True, acquire_by=acquire_by)
+                continue
+            else:
+                continue
+            del self._waiting_reads[jid]
+            self._reject_job(job, reason)
 
     def _reject_job(self, job: TransferJob, reason: str) -> None:
+        if reason == "read_deadline" and (l3 := job.req_context.get_state(L3Request)):
+            l3.close_reads(error=True)
         self._rejected.append((job, JobResult(job_id=job.job_id, success=False)))
         if job.is_promotion and self._read_progress_event is not None:
             self._read_progress_event.set()
@@ -1912,6 +2112,13 @@ class EicTierManager(SecondaryTierManager):
         self._reap_retired_reads()
         results, self._rejected = self._rejected, []
         for job_id, (job, future, deadline) in list(self._pending.items()):
+            if (
+                job.is_promotion
+                and deadline is not None
+                and time.monotonic() >= deadline
+                and (l3 := job.req_context.get_state(L3Request))
+            ):
+                l3.close_reads(error=True)
             if (
                 job.is_promotion
                 and self._page_layout is not None
@@ -2006,10 +2213,36 @@ class EicTierManager(SecondaryTierManager):
                 )
             results.append((job, result))
 
+        if self._waiting_reads:
+            self._advance_read_queue()
+            results.extend(self._rejected)
+            self._rejected.clear()
         for job, result in results:
             try:
                 if job.is_promotion:
                     self._record_read_result(job, result)
+                ctx = job.req_context
+                if self._l3_pub is not None and (l3 := ctx.get_state(L3Request)):
+                    config = self._l3_pub.config
+                    if job.is_promotion:
+                        l3.on_load_finished(
+                            ctx,
+                            job.keys,
+                            result,
+                            config.strides,
+                            isinstance(result, _EicResult) and result.missing,
+                            config.domain,
+                            self._l3_pub.send_json,
+                        )
+                    else:
+                        l3.on_store_finished(
+                            ctx,
+                            job.keys,
+                            config.strides,
+                            result.success,
+                            config.domain,
+                            self._l3_pub.send_json,
+                        )
                 yield result
             finally:
                 if result.deferred_release is None:
@@ -2056,6 +2289,16 @@ class EicTierManager(SecondaryTierManager):
                 state.first_gap = position
 
     def on_request_finished(self, req_context: ReqContext) -> None:
+        if self._l3_pub is not None and (l3 := req_context.get_state(L3Request)):
+            l3.close_reads()
+        if (
+            self._waiting_reads
+            and (state := req_context.get_state(_EicReadState))
+            and state.active_job is not None
+            and state.active_job in self._waiting_reads
+        ):
+            job, _, _ = self._waiting_reads.pop(state.active_job)
+            self._reject_job(job, "read_closed")
         self._read_deadlines.pop(req_context.req_id, None)
         self._lookup.cleanup(req_context.req_id)
 
@@ -2063,9 +2306,18 @@ class EicTierManager(SecondaryTierManager):
         self._lookup.flush()
 
     def has_pending_work(self) -> bool:
-        return bool(self._pending or self._rejected or self._retired_reads)
+        return bool(
+            self._pending
+            or self._waiting_reads
+            or self._rejected
+            or self._retired_reads
+        )
 
     def drain_jobs(self) -> None:
+        # reset_cache invalidates the slots reserved for unstarted jobs.
+        for job, _, _ in self._waiting_reads.values():
+            self._reject_job(job, "reset")
+        self._waiting_reads.clear()
         wait(
             [future for _, future, _ in self._pending.values()]
             + [future for future, _ in self._retired_reads.values()]
@@ -2074,6 +2326,9 @@ class EicTierManager(SecondaryTierManager):
 
     def shutdown(self) -> None:
         self._lookup.shutdown()
+        for jid in self._waiting_reads:
+            self._release_budget(jid)
+        self._waiting_reads.clear()
         self._read_executor.shutdown(wait=True)
         if self._write_executor is not self._read_executor:
             self._write_executor.shutdown(wait=True)

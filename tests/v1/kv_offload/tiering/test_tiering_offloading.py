@@ -292,8 +292,9 @@ _CASCADE_SUPPLY_BEHAVIOR = {
     # test_cascade_rejects_retry_from_primary. The primary tier resolves every
     # key it holds, so RETRY cannot reach the cascade, and parking on it would
     # have no guarantee of draining, which is what makes parking HIT_PENDING
-    # safe. It is the one case no real primary tier can produce.
+    # safe. The read budget also belongs to the parent, not the primary.
     LookupResult.RETRY: "unreachable",
+    LookupResult.WAIT_BUDGET: "unreachable",
 }
 
 
@@ -2054,3 +2055,152 @@ def test_tiering_spec_rejects_a_tier_that_declares_the_reserved_tier_label():
         pytest.raises(AssertionError, match="reserved label 'tier'"),
     ):
         TieringOffloadingSpec.config_info_keys({"secondary_tiers": tier_configs})
+
+
+def _read_rank(wait_ms=1000):
+    region = _mock_mmap_region(8, row_bytes=16)
+    primary = CPUPrimaryTierOffloadingManager(num_chunks=8, mmap_region=region)
+    secondary = ExampleSecondaryTierManager(
+        offloading_spec=_MOCK_OFFLOADING_SPEC,
+        primary_kv_view=region.create_kv_memoryview(),
+        tier_type="example",
+    )
+    secondary.chunks.update(dict.fromkeys(to_keys(range(6)), True))
+    manager = TieringOffloadingManager(
+        primary, [secondary], max_inflight_l3_read_bytes=32, l3_read_wait_ms=wait_ms
+    )
+    return manager, secondary
+
+
+def _step_reads(manager):
+    manager.on_schedule_end(ScheduleEndContext(new_req_ids=[], preempted_req_ids=()))
+
+
+def test_read_budget_spans_promotion_and_gpu_completion():
+    m, _ = _read_rank()
+    other, _ = _read_rank()
+    x, y, z = to_keys(range(3))
+    a, b = ReqContext("a"), ReqContext("b")
+    for req in (a, b):
+        m.on_new_request(req)
+    assert m.lookup(x, a) is LookupResult.HIT_PENDING
+    assert m.lookup(y, a) is LookupResult.HIT_PENDING
+    assert m.lookup(z, b) is LookupResult.WAIT_BUDGET
+    assert m.waiting_for_read_credit(b)
+    assert other.lookup(z, ReqContext("other-rank")) is LookupResult.HIT_PENDING
+    assert m.lookup(to_keys([8])[0], b) is LookupResult.MISS
+    _step_reads(m)
+    assert m.lookup(x, a) is LookupResult.HIT
+    assert m.lookup(z, b) is LookupResult.WAIT_BUDGET
+    m.prepare_load([x, y], a)
+    m.on_request_finished(a)
+    assert m.lookup(z, b) is LookupResult.WAIT_BUDGET
+    m.complete_load([x, y], a)
+    assert not m.waiting_for_read_credit(b)
+    assert m.lookup(z, b) is LookupResult.HIT_PENDING
+
+
+@pytest.mark.parametrize("reason", ["abort", "failed", "unused", "reset"])
+def test_read_budget_returns_bytes_on_early_exit(reason):
+    m, tier = _read_rank(wait_ms=0)
+    x, y, z = to_keys(range(3))
+    a, b = ReqContext("a"), ReqContext("b")
+    for req in (a, b):
+        m.on_new_request(req)
+    assert m.lookup(x, a) is LookupResult.HIT_PENDING
+    assert m.lookup(y, a) is LookupResult.HIT_PENDING
+    assert m.lookup(z, b) is LookupResult.MISS
+    if reason == "failed":
+        del tier.chunks[x]
+    if reason == "reset":
+        m.reset_cache()
+        m.on_reset_flushed()
+    else:
+        _step_reads(m)
+        if reason == "abort":
+            m.on_request_finished(a)
+            assert m.read_budget.inflight_bytes == 32
+        _step_reads(m)
+        if reason == "unused":
+            m.on_request_finished(a)
+    assert m.read_budget.inflight_bytes == 0
+    assert m.lookup(z, b) is LookupResult.HIT_PENDING
+
+
+def test_read_budget_partial_result_and_retry_deadline(monkeypatch):
+    m, tier = _read_rank(wait_ms=100)
+    a, b = ReqContext("a"), ReqContext("b")
+    x, y, z = to_keys(range(3))
+    for req in (a, b):
+        m.on_new_request(req)
+
+    def partial(job):
+        tier.completed_jobs.append(
+            JobResult(job_id=job.job_id, success=False, successful_keys=(x,))
+        )
+
+    monkeypatch.setattr(tier, "submit_load", partial)
+    assert m.lookup(x, a) is LookupResult.HIT_PENDING
+    assert m.lookup(y, a) is LookupResult.HIT_PENDING
+    assert m.lookup(z, b) is LookupResult.WAIT_BUDGET
+    m.read_budget.waiting["b"] = 0
+    assert not m.waiting_for_read_credit(b)
+    assert m.lookup(z, b) is LookupResult.MISS
+    _step_reads(m)
+    assert m.lookup(x, a) is LookupResult.HIT
+    assert m.read_budget.inflight_bytes == 16
+    m.prepare_load([x], a)
+    m.complete_load([x], a)
+    assert m.read_budget.inflight_bytes == 0
+    m.on_request_finished(b)
+    assert not m.read_budget.waiting
+
+
+def test_read_budget_can_admit_a_prefix_larger_than_the_limit():
+    m, _ = _read_rank()
+    req = ReqContext("long")
+    m.on_new_request(req)
+    x, y, z = to_keys(range(3))
+    for key in (x, y):
+        assert m.lookup(key, req) is LookupResult.HIT_PENDING
+    _step_reads(m)
+    assert m.lookup(x, req) is LookupResult.HIT
+    assert m.lookup(y, req) is LookupResult.HIT
+    assert m.lookup(z, req) is LookupResult.MISS
+    assert not m.read_budget.waiting
+    m.prepare_load([x, y], req)
+    m.complete_load([x, y], req)
+    assert m.read_budget.inflight_bytes == 0
+
+
+def test_read_budget_holds_failed_page_until_late_dma_releases_it(monkeypatch):
+    m, tier = _read_rank()
+    x, y, z = to_keys(range(3))
+    ready = threading.Event()
+
+    def partial(job):
+        tier.completed_jobs.append(
+            JobResult(job.job_id, False, successful_keys=(x,), deferred_release=ready)
+        )
+
+    monkeypatch.setattr(tier, "submit_load", partial)
+    a, b = ReqContext("a"), ReqContext("b")
+    for context in (a, b):
+        m.on_new_request(context)
+    assert m.lookup(x, a) is LookupResult.HIT_PENDING
+    assert m.lookup(y, a) is LookupResult.HIT_PENDING
+    _step_reads(m)
+    _step_reads(m)
+    assert m.lookup(x, a) is LookupResult.HIT
+    assert m.lookup(z, b) is LookupResult.WAIT_BUDGET
+    assert m.read_budget.inflight_bytes == 32
+    m.prepare_load([x], a)
+    m.complete_load([x], a)
+    assert m.read_budget.inflight_bytes == 16
+    m.on_request_finished(a)
+    assert m.read_budget.inflight_bytes == 16
+    ready.set()
+    # The last lookup already polled this step.
+    _step_reads(m)
+    _step_reads(m)
+    assert m.read_budget.inflight_bytes == 0
