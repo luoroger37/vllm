@@ -45,6 +45,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.coordinator imp
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.data import (  # noqa: E501
     BlobBlockHashes,
     ChunkedTokenDatabase,
+    Dsv41MLALayout,
     KeyMetadata,
     LBHNCStoreLayout,
     LBNHCStoreLayout,
@@ -53,6 +54,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.data import (  
     MooncakeStoreWorkerMetadata,
     PoolKey,
     ReqMeta,
+    StoreLayout,
     StoreShardId,
     TailKeyBoundary,
     TPShardedStoreLayout,
@@ -803,8 +805,15 @@ class KVCacheStoreSendingThread(KVTransferThread):
                 ):
                     block_idx = start // db.block_size
                     group_blocks = block_ids_per_group[g_idx]
-                    if block_idx >= len(group_blocks) or (
-                        group_blocks[block_idx] == NULL_BLOCK_ID
+                    pages = (
+                        db.block_size // Dsv41MLALayout.PAGE_TOKENS
+                        if isinstance(db.store_layout, Dsv41MLALayout)
+                        else 1
+                    )
+                    first = block_idx * pages
+                    if (
+                        first + pages > len(group_blocks)
+                        or NULL_BLOCK_ID in group_blocks[first : first + pages]
                     ):
                         logger.debug(
                             "Skipping unavailable Mooncake store source block "
@@ -832,6 +841,16 @@ class KVCacheStoreSendingThread(KVTransferThread):
             save_exists_start = time.perf_counter()
             try:
                 exists_states = self.store.batch_is_exist(keys)
+                if (
+                    not exists_states
+                    or len(exists_states) != len(keys)
+                    or any(x < 0 for x in exists_states)
+                ):
+                    logger.warning(
+                        "Unconfirmed Mooncake existence check, dropping save for %s",
+                        req_id,
+                    )
+                    return
             except Exception:
                 self._record_operation(
                     "save_exists",
@@ -942,6 +961,9 @@ class KVCacheStoreSendingThread(KVTransferThread):
                 logger.error("Failed to put key %s, error: %s", keys, e)
                 put_had_exception = True
             else:
+                if not res or len(res) != len(keys):
+                    logger.warning("Incomplete Mooncake put response for %s", req_id)
+                    return
                 failed_indices = {i for i, value in enumerate(res) if value < 0}
                 self._record_operation(
                     "save_put",
@@ -1084,6 +1106,7 @@ class KVCacheStoreRecvingThread(KVTransferThread):
         # are only unique within a group, so failures are reported per request.
         self._is_hma_required = is_hma_required
         self._failed_requests: set[str] = set()
+        self._prefixes: dict[str, int] = {}
         self.disk_offload_buffer_budget_bytes = disk_offload_buffer_budget_bytes
         self.usable_disk_offload_buffer_budget_bytes = (
             None
@@ -1107,6 +1130,12 @@ class KVCacheStoreRecvingThread(KVTransferThread):
             failed = self._failed_requests.copy()
             self._failed_requests.clear()
         return failed
+
+    def take_prefixes(self, done: set[str]) -> dict[str, int]:
+        with self.done_task_lock:
+            return {
+                req: self._prefixes.pop(req) for req in done if req in self._prefixes
+            }
 
     def _report_load_error(self, req_id: str, block_ids: list[int]) -> None:
         if self._is_hma_required:
@@ -1243,6 +1272,8 @@ class KVCacheStoreRecvingThread(KVTransferThread):
         current_batch_keys: list[str] = key_list_c
         current_batch_block_ids: list[int] = block_id_list_c
         batch_bytes = 0
+        canonical = isinstance(self.token_databases[0].store_layout, Dsv41MLALayout)
+        verified = mask_num
         try:
             for (
                 batch_keys,
@@ -1261,6 +1292,36 @@ class KVCacheStoreRecvingThread(KVTransferThread):
                 res = self.store.batch_get_into_multi_buffers(
                     batch_keys, batch_addrs, batch_sizes
                 )
+                if canonical:
+                    # RealClient returns a positive byte count on success. No
+                    # rotation (TP=1), so even a short vector has a safe prefix.
+                    count = 0
+                    for i, (actual, expected) in enumerate(
+                        zip(res or [], batch_sizes, strict=False)
+                    ):
+                        if actual != sum(expected):
+                            break
+                        count = i + 1
+                    if res and len(res) > len(batch_keys):
+                        count = 0
+                    verified += count * self.block_size
+                    if count != len(batch_keys):
+                        self._record_operation(
+                            "load_get",
+                            load_get_start,
+                            len(batch_keys),
+                            num_bytes=batch_bytes,
+                            status="partial_failure",
+                            num_failed_keys=len(batch_keys) - count,
+                        )
+                        logger.warning(
+                            "Short load req=%s verified=%d expected=%d result=%s",
+                            req_id,
+                            verified,
+                            token_len,
+                            res,
+                        )
+                        break
                 if tiers_by_key is not None:
                     _log_mooncake_load_tier_summary(
                         req_id, batch_keys, res, tiers_by_key
@@ -1293,7 +1354,8 @@ class KVCacheStoreRecvingThread(KVTransferThread):
                     )
                     break
         except Exception as e:
-            self._report_load_error(req_id, current_batch_block_ids)
+            if not canonical:
+                self._report_load_error(req_id, current_batch_block_ids)
             self._record_operation(
                 "load_get",
                 load_get_start,
@@ -1308,6 +1370,9 @@ class KVCacheStoreRecvingThread(KVTransferThread):
                 e,
             )
 
+        if canonical and verified < token_len:
+            with self.done_task_lock:
+                self._prefixes[req_id] = verified
         self.set_finished_request(req_id)
         self.request_queue.task_done()
 
@@ -1319,6 +1384,8 @@ class KVCacheStoreRecvingThread(KVTransferThread):
 
 class MooncakeStoreWorker:
     """Worker-side component for MooncakeStoreConnector."""
+
+    _canonical_mla = False
 
     @staticmethod
     def _create_mem_pool(
@@ -1511,6 +1578,8 @@ class MooncakeStoreWorker:
         self.coord = MooncakeStoreCoordinator.from_kv_cache_config(
             kv_cache_config, vllm_config, self.block_size, self.hash_block_size
         )
+        self.block_size = self.coord.lcm_block_size
+        self._canonical_mla = extra_config.get("dsv41_mla_store") is True
         self._kv_cache_groups = self.coord.kv_cache_groups
         self.store_tp_size, store_namespace, store_layout_cls = (
             self._select_store_layout(extra_config)
@@ -1643,8 +1712,10 @@ class MooncakeStoreWorker:
                 group_id=group_idx,
                 tp_rank=group_tp_rank,
             )
-            store_layout: TPShardedStoreLayout | None = None
-            if layout_cls is not None:
+            store_layout: StoreLayout | None = None
+            if self._canonical_mla:
+                store_layout = Dsv41MLALayout(group_metadata, hash_block_size)
+            elif layout_cls is not None:
                 assert self.store_tp_size is not None
                 store_layout = layout_cls(
                     group_metadata,
@@ -1888,8 +1959,10 @@ class MooncakeStoreWorker:
                 self.coord,
                 self.token_dbs,
                 self.block_size,
-                self.tp_rank,
-                self._group_tp_replication_factors,
+                self.pcp_rank if self._canonical_mla else self.tp_rank,
+                (self.pcp_size,)
+                if self._canonical_mla
+                else self._group_tp_replication_factors,
                 self.kv_role,
                 ready_event_sending,
                 self.enable_kv_events,
@@ -2022,14 +2095,17 @@ class MooncakeStoreWorker:
             return KVConnectorTransferResults(done_sending, done_recving)
 
         failed_recving: set[str] = set()
+        prefixes = {}
         if self.load_async:
             for recv_thread in self.kv_recv_threads:
                 failed_recving |= recv_thread.get_and_clear_failed_requests()
+                prefixes.update(recv_thread.take_prefixes(done_recving))
 
         return KVConnectorTransferResults(
             finished_sending=done_sending,
             finished_recving=done_recving,
-            failed_recving=failed_recving,
+            failed_recving=failed_recving | prefixes.keys(),
+            verified_prefix_tokens=prefixes,
         )
 
     def _record_kv_connector_operation(
@@ -2154,6 +2230,9 @@ class MooncakeStoreWorker:
         lookup_start = time.perf_counter()
         try:
             res = self.store.batch_is_exist(candidate_keys)
+            if not res or len(res) != len(candidate_keys):
+                logger.warning("Incomplete Mooncake lookup response")
+                return MooncakeLookupResult(0)
             self._record_kv_connector_operation(
                 "lookup_exists",
                 time.perf_counter() - lookup_start,

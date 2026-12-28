@@ -277,11 +277,16 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         self._split_pcp_completions = (
             vllm_config.is_dsv41_full_prefill_pcp_mooncake
             and len(child_names) == 2
-            and set(child_names) == {"MooncakeConnector", "OffloadingConnector"}
+            and "MooncakeConnector" in child_names
+            and (
+                "OffloadingConnector" in child_names
+                or "MooncakeStoreConnector" in child_names
+            )
         )
         if self._split_pcp_completions:
             self._producer = child_names.index("MooncakeConnector")
-            self._offloader = child_names.index("OffloadingConnector")
+            self._offloader = 1 - self._producer
+            self._pcp_store = child_names[self._offloader] == "MooncakeStoreConnector"
             producer_config = self._ktc_kv_transfer_config[self._producer]
             if (
                 producer_config.get_from_extra_config("pcp_sender_policy", "rank0")
@@ -504,6 +509,12 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                 if index == self._producer:
                     assert not child_results.finished_recving
                     self._local_sender_results.update(child_results.finished_sending)
+                elif self._pcp_store:
+                    # Store loads use the ordinary all-rank completion counter.
+                    # Only the PD sender has rank-zero ownership.
+                    assert not child_results.finished_sending
+                    results = child_results
+                    continue
                 else:
                     # Offloading reports load and store completions by job ID
                     # in its worker metadata.
@@ -512,6 +523,7 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                 continue
             results.finished_recving.update(child_results.finished_recving)
             results.failed_recving.update(child_results.failed_recving)
+            results.verified_prefix_tokens.update(child_results.verified_prefix_tokens)
             for req_id in child_results.finished_sending:
                 extra_pending = self._extra_async_saves.get(req_id)
                 if extra_pending is None:
@@ -668,6 +680,8 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     def _prefill_offload_jobs(
         self, metadata: MultiKVConnectorMetadata
     ) -> dict[int, PrefillTransfer]:
+        if self._pcp_store:
+            return {}
         offloading = metadata.metadata[self._offloader]
         assert isinstance(offloading, OffloadingConnectorMetadata)
         jobs = {
@@ -722,6 +736,8 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
             metadata.prefill_owners if metadata else {},
             self._pcp_ranks,
         )
+        if self._pcp_store:
+            loaded = output.finished_recving or set()
         for index, connector in enumerate(self._connectors):
             child_meta = metadata.metadata[index] if metadata else None
             if index == self._offloader and isinstance(

@@ -153,7 +153,47 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
                     f"{spec.mamba_cache_mode!r} != 'align'"
                 )
         pcp = vllm_config.parallel_config.prefill_context_parallel_size
-        if len(store_group_ids) > 1 and pcp > 1:
+        extra = vllm_config.kv_transfer_config.kv_connector_extra_config
+        if extra.get("dsv41_mla_store") is True:
+            from vllm.v1.kv_cache_interface import (
+                KVCacheSpecKind,
+                get_kv_cache_spec_kind,
+            )
+
+            groups = kv_cache_config.kv_cache_groups
+            parallel = vllm_config.parallel_config
+            if (
+                vllm_config.model_config.architecture != "DeepseekV41ForCausalLM"
+                or pcp not in (1, 8)
+                or parallel.tensor_parallel_size != 1
+                or parallel.pipeline_parallel_size != 1
+                or parallel.decode_context_parallel_size != 1
+                or not vllm_config.cache_config.swa_bounded_replay
+                or not extra.get("load_async", True)
+                or vllm_config.kv_transfer_config.kv_load_failure_policy != "recompute"
+                or len(store_group_ids) != 1
+                or any(
+                    get_kv_cache_spec_kind(groups[i].kv_cache_spec)
+                    != KVCacheSpecKind.MLA_ATTENTION
+                    or groups[i].kv_cache_spec.block_size != 64
+                    for i in store_group_ids
+                )
+            ):
+                structure = [
+                    (
+                        get_kv_cache_spec_kind(g.kv_cache_spec),
+                        g.kv_cache_spec.block_size,
+                    )
+                    for g in groups
+                ]
+                raise ValueError(
+                    "DSV4.1 Store requires one replicated MLA64 group, "
+                    "bounded SWA replay and async recompute. "
+                    f"store_ids={store_group_ids}, pcp={pcp}, "
+                    f"bounded={vllm_config.cache_config.swa_bounded_replay}, "
+                    f"groups={structure}"
+                )
+        elif len(store_group_ids) > 1 and pcp > 1:
             unsupported.append(f"PCP > 1 (pcp={pcp}) with hybrid attention")
         if unsupported:
             raise ValueError(

@@ -145,6 +145,33 @@ class MooncakeStoreCoordinator:
         dcp_world_size = vllm_config.parallel_config.decode_context_parallel_size
         spec_config = vllm_config.speculative_config
         alignment = kv_cache_config.cache_hit_alignment_tokens
+        if (
+            vllm_config.kv_transfer_config is not None
+            and vllm_config.kv_transfer_config.kv_connector_extra_config.get(
+                "dsv41_mla_store"
+            )
+            is True
+        ):
+            # Only the Store sees 2048-token objects. The engine still owns 64-token
+            # pages, its original chain hashes, and all SWA block tables.
+            from .data import Dsv41MLALayout
+
+            (group,) = kv_cache_config.prefix_cacheable_groups
+            mla = _unwrap_spec(group.kv_cache_spec)
+            logical = FullAttentionSpec(
+                block_size=Dsv41MLALayout.OBJECT_TOKENS,
+                num_kv_heads=1,
+                head_size=mla.head_size,
+                dtype=mla.dtype,
+            )
+            return cls(
+                [replace(group, kv_cache_spec=logical)],
+                logical.block_size,
+                hash_block_size,
+                use_eagle=False,
+                retention_interval=None,
+                enable_partial_hash_hits=False,
+            )
         return cls(
             [
                 replace(

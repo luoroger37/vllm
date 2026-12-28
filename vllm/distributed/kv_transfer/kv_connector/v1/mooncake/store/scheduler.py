@@ -135,6 +135,8 @@ def _partial_tail_non_mamba_puts(
 class MooncakeStoreScheduler:
     """Scheduler-side component for MooncakeStoreConnector."""
 
+    _canonical_mla = False
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -191,6 +193,8 @@ class MooncakeStoreScheduler:
             )
             self.enable_partial_hash_hits = self._store_coord.enable_partial_hash_hits
 
+            self._block_size = self._store_coord.lcm_block_size
+        self._canonical_mla = kvc_extra_config.get("dsv41_mla_store") is True
         self._gpu_block_pool: BlockPool | None = None
         self._num_workers = vllm_config.parallel_config.world_size
         self._next_store_job_id = 0
@@ -217,6 +221,13 @@ class MooncakeStoreScheduler:
         Returns ``(None, False)`` when an async lookup is still in flight,
         signaling the scheduler to retry this request on a later step.
         """
+        # A partially local object may contain pages shared with other requests.
+        # Never overwrite these pages with an in-flight remote load.
+        if self._canonical_mla and (
+            num_computed_tokens % self._block_size
+            or request.request_id in self._unfinished_requests
+        ):
+            return 0, False
         if not self.enable_lookup:
             return 0, False
 

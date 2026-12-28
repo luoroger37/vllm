@@ -554,6 +554,80 @@ class LBNHCStoreLayout(TPShardedStoreLayout):
             )
 
 
+class Dsv41MLALayout(RankLocalStoreLayout):
+    """One packed, rank-independent MLA object. No SWA or padding bytes."""
+
+    PAGE_TOKENS = 64
+    OBJECT_TOKENS = 2048
+
+    def __init__(self, metadata: KeyMetadata, hash_block_size: int):
+        super().__init__(metadata, self.OBJECT_TOKENS, hash_block_size)
+        self._key_prefix = (
+            f"{metadata.cache_prefix}@{metadata.model_name}@dsv41-mla64x32-v1"
+        )
+
+    def lookup_key_prefixes(
+        self, rank_namespaces: Sequence[RankNamespace]
+    ) -> tuple[str, ...]:
+        return (self._key_prefix,)
+
+    def register_kv_caches(
+        self, kv_caches: Sequence[torch.Tensor], num_blocks: int
+    ) -> None:
+        from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
+            _DSV41_SM90_64_PAYLOAD_RANGES,
+        )
+
+        # A packed arena is also used by SWA. Registering the entire allocation
+        # is fine, but only these eight certified spans may be sent or restored.
+        storage = kv_caches[0].untyped_storage()
+        base = storage.data_ptr()
+        self.stride = 116928
+        self.spans = _DSV41_SM90_64_PAYLOAD_RANGES
+        offsets = sorted(
+            (t.data_ptr() - base, t.stride(0) * t.element_size()) for t in kv_caches
+        )
+        if storage.nbytes() < num_blocks * self.stride or offsets != [
+            (start, self.stride) for start, _ in self.spans
+        ]:
+            raise ValueError(
+                "Unrecognized DSV4.1 packed MLA memory layout "
+                f"{storage.nbytes()=} {num_blocks=} "
+                f"{offsets=}"
+            )
+        self.base = base
+
+    def prepare_values(
+        self,
+        chunks: Sequence[tuple[int, int]],
+        block_ids: list[int],
+        shard_ids: Sequence[StoreShardId],
+    ) -> tuple[list[list[int]], list[list[int]], list[int]]:
+        addrs = []
+        sizes = []
+        first_pages = []
+        for (start, end), shard in zip(chunks, shard_ids, strict=True):
+            assert (
+                shard == 0
+                and start % self.OBJECT_TOKENS == 0
+                and end - start == self.OBJECT_TOKENS
+            )
+            pages = block_ids[start // self.PAGE_TOKENS : end // self.PAGE_TOKENS]
+            assert (
+                len(pages) == self.OBJECT_TOKENS // self.PAGE_TOKENS and 0 not in pages
+            )
+            first_pages.append(pages[0])
+            addrs.append(
+                [
+                    self.base + b * self.stride + lo
+                    for b in pages
+                    for lo, _ in self.spans
+                ]
+            )
+            sizes.append([hi - lo for _ in pages for lo, hi in self.spans])
+        return addrs, sizes, first_pages
+
+
 class ChunkedTokenDatabase:
     """Enumerates logical token chunks and their hashes."""
 

@@ -231,6 +231,7 @@ class KVConnectorOutput:
     # It captures a static setup info and should almost always remain constant
     # for a given connector after discovery. Default value entails no change.
     expected_finished_count: int = 0
+    verified_prefix_tokens: dict[str, int] = field(default_factory=dict)
 
     def is_empty(self):
         return (

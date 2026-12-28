@@ -72,6 +72,7 @@ class KVOutputAggregator:
         self._recv_remaining_count = dict[str, int]()
         self._send_remaining_count = dict[str, int]()
         self._failed_recving_pending = set[str]()
+        self._prefixes: dict[str, int] = {}
         self._expected_finished_count = expected_finished_count
 
         self._salvaged_outputs: list[KVConnectorOutput] = []
@@ -179,6 +180,9 @@ class KVOutputAggregator:
 
             invalid_block_ids |= kv_output.invalid_block_ids
             self._failed_recving_pending |= kv_output.failed_recving
+            for req in kv_output.failed_recving:
+                n = kv_output.verified_prefix_tokens.get(req, 0)
+                self._prefixes[req] = min(self._prefixes.get(req, n), n)
 
         failed_recving = self._failed_recving_pending & finished_recving
         self._failed_recving_pending -= failed_recving
@@ -195,6 +199,9 @@ class KVOutputAggregator:
             kv_connector_worker_meta=aggregated_kv_connector_worker_meta or None,
             invalid_block_ids=invalid_block_ids,
             failed_recving=failed_recving,
+            verified_prefix_tokens={
+                req: self._prefixes.pop(req) for req in failed_recving
+            },
             expected_finished_count=self._expected_finished_count,
         )
 

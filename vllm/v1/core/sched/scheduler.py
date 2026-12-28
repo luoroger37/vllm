@@ -2387,7 +2387,10 @@ class Scheduler(SchedulerInterface):
         failed_kv_load_req_ids: set[str] = set()
         if kv_connector_output and kv_connector_output.failed_recving:
             failed_kv_load_req_ids.update(
-                self._handle_failed_recving(kv_connector_output.failed_recving)
+                self._handle_failed_recving(
+                    kv_connector_output.failed_recving,
+                    kv_connector_output.verified_prefix_tokens,
+                )
             )
         if kv_connector_output and kv_connector_output.invalid_block_ids:
             # These blocks contain externally computed tokens that failed to
@@ -3830,7 +3833,9 @@ class Scheduler(SchedulerInterface):
 
         return affected_req_ids, total_affected_tokens, blocks_to_evict
 
-    def _handle_failed_recving(self, failed_req_ids: set[str]) -> set[str]:
+    def _handle_failed_recving(
+        self, failed_req_ids: set[str], verified: dict[str, int] | None = None
+    ) -> set[str]:
         """Fail closed for layouts whose block IDs are not globally unique."""
         affected_req_ids: set[str] = set()
         for req_id in failed_req_ids:
@@ -3841,7 +3846,9 @@ class Scheduler(SchedulerInterface):
             ):
                 affected_req_ids.add(req_id)
                 if self.recompute_kv_load_failures:
-                    request.num_computed_tokens = 0
+                    valid = verified.get(req_id, 0) if verified else 0
+                    assert 0 <= valid <= request.num_computed_tokens
+                    request.num_computed_tokens = valid
                     self.failed_recving_kv_req_ids.add(req_id)
         return set() if self.recompute_kv_load_failures else affected_req_ids
 

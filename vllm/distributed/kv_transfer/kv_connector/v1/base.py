@@ -96,6 +96,8 @@ class KVConnectorTransferResults:
     finished_sending: set[str] = field(default_factory=set)
     finished_recving: set[str] = field(default_factory=set)
     failed_recving: set[str] = field(default_factory=set)
+    # Optional exact prefix for failed async receives. Absence means zero.
+    verified_prefix_tokens: dict[str, int] = field(default_factory=dict)
 
 
 class SupportsHMA(ABC):
